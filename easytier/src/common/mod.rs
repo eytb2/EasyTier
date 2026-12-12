@@ -8,6 +8,7 @@ use tokio::{task::JoinSet, time::timeout};
 use tracing::Instrument;
 
 pub mod acl_processor;
+pub(crate) mod backoff;
 pub mod compressor;
 pub mod config;
 pub mod constants;

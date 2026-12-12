@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::{
     common::{
         MachineIdOptions,
+        backoff::Backoff,
         config::TomlConfigLoader,
         global_ctx::{ArcGlobalCtx, GlobalCtx},
         log,
@@ -127,7 +128,7 @@ impl WebClient {
         secure_mode: bool,
         mut connector: Box<dyn TunnelConnector>,
     ) {
-        let mut backoff = reconnect::Backoff::default();
+        let mut backoff = Backoff::default();
         loop {
             let (stable, reason) =
                 match Self::open_session(&mut *connector, &controller, secure_mode).await {
@@ -142,7 +143,10 @@ impl WebClient {
                 };
 
             // Drop the old session before sleeping. All exits share this single retry loop.
-            let delay = backoff.next_delay(stable);
+            if stable {
+                backoff.reset();
+            }
+            let delay = backoff.next_delay(std::time::Duration::from_secs(60));
             log::warn!(
                 reason,
                 attempt = backoff.attempts(),

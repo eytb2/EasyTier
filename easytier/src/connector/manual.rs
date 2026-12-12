@@ -5,11 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
 use crate::{
-    common::{PeerId, dns::socket_addrs, join_joinset_background},
+    common::{PeerId, backoff::Backoff, dns::socket_addrs, join_joinset_background},
     peers::peer_conn::PeerConnId,
     proto::{
         api::instance::{
@@ -34,7 +34,52 @@ use crate::{
 
 use super::create_connector_by_url;
 
-type ConnectorMap = Arc<DashSet<url::Url>>;
+const PEER_RETRY_LIMIT: Duration = Duration::from_secs(30);
+const STABLE_LINK: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+enum RetryState {
+    #[default]
+    Ready,
+    WaitingUntil(Instant),
+    ConnectedSince(Instant),
+}
+
+#[derive(Default)]
+struct PeerRetry {
+    backoff: Backoff,
+    state: RetryState,
+}
+
+impl PeerRetry {
+    fn failed(&mut self, now: Instant) {
+        let delay = self.backoff.next_delay(PEER_RETRY_LIMIT);
+        self.state = RetryState::WaitingUntil(now + delay);
+        tracing::debug!(
+            attempt = self.backoff.attempts(),
+            retry_ms = delay.as_millis() as u64,
+            "Peer reconnect scheduled"
+        );
+    }
+
+    // Called only for disconnected URLs. A short-lived handshake must not
+    // restart the fast retry sequence every time the other end closes.
+    fn ready_after_disconnect(&mut self, now: Instant) -> bool {
+        match self.state {
+            RetryState::Ready => true,
+            RetryState::WaitingUntil(deadline) => now >= deadline,
+            RetryState::ConnectedSince(start) if now.duration_since(start) >= STABLE_LINK => {
+                self.backoff.reset();
+                self.state = RetryState::Ready;
+                true
+            }
+            RetryState::ConnectedSince(_) => {
+                self.failed(now);
+                false
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ReconnResult {
@@ -44,7 +89,7 @@ struct ReconnResult {
 }
 
 struct ConnectorManagerData {
-    connectors: ConnectorMap,
+    connectors: DashMap<url::Url, PeerRetry>,
     reconnecting: DashSet<url::Url>,
     peer_manager: Weak<PeerManager>,
     alive_conn_urls: Arc<DashSet<url::Url>>,
@@ -62,7 +107,7 @@ pub struct ManualConnectorManager {
 
 impl ManualConnectorManager {
     pub fn new(global_ctx: ArcGlobalCtx, peer_manager: Arc<PeerManager>) -> Self {
-        let connectors = Arc::new(DashSet::new());
+        let connectors = DashMap::new();
         let tasks = JoinSet::new();
 
         let mut ret = Self {
@@ -139,11 +184,11 @@ impl ManualConnectorManager {
         T: TunnelConnector + 'static,
     {
         tracing::info!("add_connector: {}", connector.remote_url());
-        self.data.connectors.insert(connector.remote_url());
+        self.data.connectors.entry(connector.remote_url()).or_default();
     }
 
     pub async fn add_connector_by_url(&self, url: url::Url) -> Result<(), Error> {
-        self.data.connectors.insert(url);
+        self.data.connectors.entry(url).or_default();
         Ok(())
     }
 
@@ -214,6 +259,7 @@ impl ManualConnectorManager {
         let mut reconn_interval = tokio::time::interval(std::time::Duration::from_millis(
             use_global_var!(MANUAL_CONNECTOR_RECONNECT_INTERVAL_MS),
         ));
+        reconn_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (reconn_result_send, mut reconn_result_recv) = mpsc::channel(100);
         let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
         join_joinset_background(tasks.clone(), "connector_reconnect_tasks".to_string());
@@ -226,18 +272,30 @@ impl ManualConnectorManager {
                         continue;
                     }
                     for dead_url in dead_urls {
+                        // Waiting URLs remain visible as disconnected and can be removed.
+                        // Drop the map guard before removing the entry or spawning work.
+                        let ready = data.connectors.get_mut(&dead_url)
+                            .is_some_and(|mut retry| retry.ready_after_disconnect(Instant::now()));
+                        if !ready || !data.reconnecting.insert(dead_url.clone()) {
+                            continue;
+                        }
+                        let Some((_, mut retry)) = data.connectors.remove(&dead_url) else {
+                            data.reconnecting.remove(&dead_url);
+                            continue;
+                        };
                         let data_clone = data.clone();
                         let sender = reconn_result_send.clone();
-                        data.connectors.remove(&dead_url).unwrap();
-                        let insert_succ = data.reconnecting.insert(dead_url.clone());
-                        assert!(insert_succ);
 
                         tasks.lock().unwrap().spawn(async move {
-                            let reconn_ret = Self::conn_reconnect(data_clone.clone(), dead_url.clone() ).await;
-                            let _ = sender.send(reconn_ret).await;
-
-                            data_clone.reconnecting.remove(&dead_url).unwrap();
-                            data_clone.connectors.insert(dead_url.clone());
+                            let ret = Self::conn_reconnect(data_clone.clone(), dead_url.clone()).await;
+                            if ret.is_ok() {
+                                retry.state = RetryState::ConnectedSince(Instant::now());
+                            } else {
+                                retry.failed(Instant::now());
+                            }
+                            data_clone.connectors.insert(dead_url.clone(), retry);
+                            data_clone.reconnecting.remove(&dead_url);
+                            let _ = sender.send(ret).await;
                         });
                     }
                     tracing::info!("reconn_interval tick, done");
@@ -449,6 +507,47 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn peer_retry_is_independent_and_respects_deadlines() {
+        let mut failed = PeerRetry::default();
+        let mut fresh = PeerRetry::default();
+        let mut now = Instant::now();
+        for attempt in 1..=10 {
+            failed.failed(now);
+            let RetryState::WaitingUntil(deadline) = failed.state else {
+                panic!("failed URL must wait");
+            };
+            let delay = deadline - now;
+            assert!((Duration::from_secs(1)..=PEER_RETRY_LIMIT).contains(&delay));
+            if attempt >= 6 {
+                assert!(delay >= Duration::from_millis(22_500));
+            }
+            assert!(!failed.ready_after_disconnect(deadline - Duration::from_millis(1)));
+            assert!(fresh.ready_after_disconnect(now));
+            assert!(failed.ready_after_disconnect(deadline));
+            assert_eq!(failed.backoff.attempts(), attempt);
+            now = deadline;
+        }
+    }
+
+    #[test]
+    fn peer_retry_short_links_back_off_but_stable_links_redial_immediately() {
+        let mut retry = PeerRetry::default();
+        let start = Instant::now();
+        retry.failed(start);
+        retry.state = RetryState::ConnectedSince(start);
+        let lost = start + STABLE_LINK - Duration::from_millis(1);
+        assert!(!retry.ready_after_disconnect(lost));
+        assert!(!retry.ready_after_disconnect(lost + Duration::from_secs(1)));
+        assert_eq!(retry.backoff.attempts(), 2);
+
+        retry.state = RetryState::ConnectedSince(start);
+        assert!(retry.ready_after_disconnect(start + STABLE_LINK));
+        assert_eq!(retry.backoff.attempts(), 0);
+        retry.failed(start + STABLE_LINK);
+        assert_eq!(retry.backoff.attempts(), 1);
+    }
 
     #[tokio::test]
     async fn reconnect_timeout_reports_exhausted_budget_for_stage() {
