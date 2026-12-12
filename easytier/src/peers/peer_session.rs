@@ -473,6 +473,9 @@ mod tests {
         ));
         store.insert_session(key.clone(), session);
 
+        // Simulate an old session reused just before GC, without sleeping in the test.
+        let previous = Instant::now() - SESSION_IDLE_TIMEOUT;
+        store.sessions.get(&key).unwrap().last_used_at.store(previous);
         assert!(store.get(&key).is_some());
         store.evict_unused_sessions();
 
