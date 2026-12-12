@@ -1,9 +1,12 @@
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU32, Ordering},
+};
 
 use tokio::{
     sync::{Mutex, broadcast},
     task::JoinSet,
-    time::interval,
+    time::{MissedTickBehavior, interval},
 };
 
 use crate::{
@@ -24,7 +27,7 @@ use super::controller::Controller;
 #[derive(Debug, Clone)]
 struct HeartbeatCtx {
     notifier: Arc<broadcast::Sender<HeartbeatResponse>>,
-    resp: Arc<Mutex<Option<HeartbeatResponse>>>,
+    successful: Arc<AtomicU32>,
 }
 
 pub struct Session {
@@ -47,7 +50,7 @@ impl Session {
         let (tx, _rx1) = broadcast::channel(2);
         let heartbeat_ctx = HeartbeatCtx {
             notifier: Arc::new(tx),
-            resp: Arc::new(Mutex::new(None)),
+            successful: Arc::new(AtomicU32::new(0)),
         };
 
         Session {
@@ -73,8 +76,8 @@ impl Session {
         let device_os = controller.device_os();
         let controller = Arc::downgrade(&controller);
 
-        let ctx_clone = ctx.clone();
         let mut tick = interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let client = rpc_mgr
             .rpc_client()
             .scoped_client::<WebServerServiceClientFactory<BaseController>>(1, 1, "".to_string());
@@ -114,12 +117,18 @@ impl Session {
                     }
                     Ok(resp) => {
                         tracing::debug!("heartbeat response: {:?}", resp);
-                        let _ = ctx_clone.notifier.send(resp);
-                        ctx_clone.resp.lock().await.replace(resp);
+                        ctx.successful.fetch_add(1, Ordering::Relaxed);
+                        let _ = ctx.notifier.send(resp);
                     }
                 }
             }
         });
+    }
+
+    // The first heartbeat is immediate. Require another one a full interval later
+    // so short-lived connections cannot reset the client's retry budget.
+    pub(super) fn was_stable(&self) -> bool {
+        self.heartbeat_ctx.successful.load(Ordering::Relaxed) >= 2
     }
 
     pub async fn start_heartbeat(&self) {

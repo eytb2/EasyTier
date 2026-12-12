@@ -335,6 +335,7 @@ zip = "4.0.0"
 
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 serial_test = "3.0.0"
 rstest = "0.25.0"
 futures-util = "0.3.31"

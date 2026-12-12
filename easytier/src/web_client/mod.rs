@@ -42,6 +42,7 @@ pub struct DefaultHooks;
 impl WebClientHooks for DefaultHooks {}
 
 pub mod controller;
+mod reconnect;
 pub mod security;
 pub mod session;
 
@@ -126,107 +127,77 @@ impl WebClient {
         secure_mode: bool,
         mut connector: Box<dyn TunnelConnector>,
     ) {
+        let mut backoff = reconnect::Backoff::default();
         loop {
-            let conn = match connector.connect().await {
-                Ok(conn) => conn,
-                Err(error) => {
-                    let wait = 1;
-                    log::warn!(%error, "Failed to connect to the server, retrying in {} seconds...", wait);
-                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                    continue;
-                }
-            };
-
-            connected.store(true, Ordering::Release);
-            log::info!("Successfully connected to {:?}", conn.info());
-
-            let mut session = session::Session::new(conn, controller.clone());
-            let support_encryption = match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                session.get_feature(),
-            )
-            .await
-            {
-                Ok(Ok(feature)) => feature.support_encryption,
-                Ok(Err(error)) => {
-                    log::warn!(%error, "GetFeature rpc failed, fallback to legacy tunnel");
-                    false
-                }
-                Err(_) => {
-                    log::warn!("GetFeature rpc timeout, fallback to legacy tunnel");
-                    false
-                }
-            };
-
-            if support_encryption && security::web_secure_tunnel_supported() {
-                log::info!("Server supports encryption, reconnecting with secure tunnel");
-                drop(session);
-
-                let conn = match connector.connect().await {
-                    Ok(conn) => conn,
-                    Err(error) => {
+            let (stable, reason) =
+                match Self::open_session(&mut *connector, &controller, secure_mode).await {
+                    Ok(mut session) => {
+                        connected.store(true, Ordering::Release);
+                        session.start_heartbeat().await;
+                        session.wait().await;
                         connected.store(false, Ordering::Release);
-                        let wait = 1;
-                        log::warn!(%error, "Failed to reconnect secure tunnel, retrying in {} seconds...", wait);
-                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                        continue;
+                        (session.was_stable(), "session ended")
                     }
+                    Err(reason) => (false, reason),
                 };
 
-                let conn = match security::upgrade_client_tunnel(conn).await {
-                    Ok(conn) => conn,
-                    Err(error) => {
-                        connected.store(false, Ordering::Release);
-                        let wait = 1;
-                        log::warn!(%error, "Noise handshake failed, retrying in {} seconds...", wait);
-                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                        continue;
-                    }
-                };
-
-                let mut session = session::Session::new(conn, controller.clone());
-                session.start_heartbeat().await;
-                session.wait().await;
-                connected.store(false, Ordering::Release);
-                log::warn!("Secure session ended, waiting 1 second before reconnecting...");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            }
-
-            if support_encryption {
-                if secure_mode {
-                    connected.store(false, Ordering::Release);
-                    let wait = 1;
-                    log::warn!(
-                        "secure-mode enabled but local build lacks aes-gcm support for web secure tunnel, retrying in {} seconds...",
-                        wait
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                    continue;
-                }
-
-                log::warn!(
-                    "Server supports encryption but local build lacks aes-gcm support for web secure tunnel, falling back to legacy tunnel"
-                );
-            }
-
-            if secure_mode {
-                connected.store(false, Ordering::Release);
-                let wait = 1;
-                log::warn!(
-                    "secure-mode enabled but server does not support encryption, retrying in {} seconds...",
-                    wait
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                continue;
-            }
-
-            session.start_heartbeat().await;
-            session.wait().await;
-            connected.store(false, Ordering::Release);
-            log::warn!("Session ended, waiting 1 second before reconnecting...");
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            // Drop the old session before sleeping. All exits share this single retry loop.
+            let delay = backoff.next_delay(stable);
+            log::warn!(
+                reason,
+                attempt = backoff.attempts(),
+                retry_ms = delay.as_millis() as u64,
+                "Config server reconnect scheduled"
+            );
+            tokio::time::sleep(delay).await;
         }
+    }
+
+    async fn open_session(
+        connector: &mut dyn TunnelConnector,
+        controller: &Arc<controller::Controller>,
+        secure_mode: bool,
+    ) -> Result<session::Session, &'static str> {
+        let conn = reconnect::connect(connector).await?;
+        let session = session::Session::new(conn, controller.clone());
+        let support_encryption = match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            session.get_feature(),
+        )
+        .await
+        {
+            Ok(Ok(feature)) => feature.support_encryption,
+            Ok(Err(_)) if secure_mode => return Err("feature negotiation failed"),
+            Err(_) if secure_mode => return Err("feature negotiation timed out"),
+            _ => {
+                log::warn!("GetFeature unavailable, falling back to legacy tunnel");
+                false
+            }
+        };
+
+        if support_encryption && security::web_secure_tunnel_supported() {
+            // The probe and secure transport form one attempt, even if the second dial fails.
+            drop(session);
+            let conn = reconnect::connect(connector).await?;
+            let conn = security::upgrade_client_tunnel(conn)
+                .await
+                .map_err(|_| "secure handshake failed")?;
+            log::info!("Secure config server session established");
+            return Ok(session::Session::new(conn, controller.clone()));
+        }
+
+        if secure_mode {
+            return Err(if support_encryption {
+                "local build lacks config server encryption"
+            } else {
+                "config server does not support encryption"
+            });
+        }
+
+        if support_encryption {
+            log::warn!("Local encryption unavailable, falling back to legacy tunnel");
+        }
+        Ok(session)
     }
 
     pub fn is_connected(&self) -> bool {
