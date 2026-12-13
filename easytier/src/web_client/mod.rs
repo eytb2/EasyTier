@@ -57,12 +57,19 @@ pub struct WebClient {
 }
 
 struct ConfigServerConnector {
+    #[cfg(feature = "mqtt-map")]
+    txt_override: Option<std::net::SocketAddrV4>,
     url: Url,
     global_ctx: ArcGlobalCtx,
 }
 
 #[async_trait]
 impl TunnelConnector for ConfigServerConnector {
+    #[cfg(feature = "mqtt-map")]
+    fn set_txt_override(&mut self, addr: Option<std::net::SocketAddrV4>) {
+        self.txt_override = addr;
+    }
+
     async fn connect(&mut self) -> std::result::Result<Box<dyn Tunnel>, TunnelError> {
         let mut connector =
             create_connector_by_url(self.url.as_str(), &self.global_ctx, IpVersion::Both)
@@ -72,6 +79,8 @@ impl TunnelConnector for ConfigServerConnector {
                     err => TunnelError::Anyhow(err.into()),
                 })?;
 
+        #[cfg(feature = "mqtt-map")]
+        connector.set_txt_override(self.txt_override);
         connector.connect().await
     }
 
@@ -129,7 +138,11 @@ impl WebClient {
         mut connector: Box<dyn TunnelConnector>,
     ) {
         let mut backoff = Backoff::default();
+        #[cfg(feature = "mqtt-map")]
+        let (url, mut mapping) = (connector.remote_url(), crate::mqtt_map::Retry::default());
         loop {
+            #[cfg(feature = "mqtt-map")]
+            connector.set_txt_override(mapping.begin(&url));
             let (stable, reason) =
                 match Self::open_session(&mut *connector, &controller, secure_mode).await {
                     Ok(mut session) => {
@@ -145,6 +158,8 @@ impl WebClient {
             // Drop the old session before sleeping. All exits share this single retry loop.
             if stable {
                 backoff.reset();
+                #[cfg(feature = "mqtt-map")]
+                mapping.stable();
             }
             let delay = backoff.next_delay(std::time::Duration::from_secs(60));
             log::warn!(
@@ -153,6 +168,9 @@ impl WebClient {
                 retry_ms = delay.as_millis() as u64,
                 "Config server reconnect scheduled"
             );
+            #[cfg(feature = "mqtt-map")]
+            mapping.wait(&url, delay).await;
+            #[cfg(not(feature = "mqtt-map"))]
             tokio::time::sleep(delay).await;
         }
     }
@@ -268,6 +286,8 @@ pub async fn run_web_client(
     };
     Ok(WebClient::new(
         ConfigServerConnector {
+            #[cfg(feature = "mqtt-map")]
+            txt_override: None,
             url: c_url,
             global_ctx,
         },

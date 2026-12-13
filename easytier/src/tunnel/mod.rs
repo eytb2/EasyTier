@@ -142,6 +142,9 @@ pub trait TunnelConnector: Send {
     fn set_bind_addrs(&mut self, _addrs: Vec<SocketAddr>) {}
     fn set_ip_version(&mut self, _ip_version: IpVersion) {}
     fn set_resolved_addr(&mut self, _addr: SocketAddr) {}
+    // Pin both the feature probe and the secure dial to the same TXT override.
+    #[cfg(feature = "mqtt-map")]
+    fn set_txt_override(&mut self, _addr: Option<std::net::SocketAddrV4>) {}
 }
 
 pub fn build_url_from_socket_addr(addr: &String, scheme: &str) -> url::Url {

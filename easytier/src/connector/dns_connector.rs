@@ -35,6 +35,8 @@ fn weighted_choice<T>(options: &[(T, u64)]) -> Option<&T> {
 
 #[derive(Debug)]
 pub struct DnsTunnelConnector {
+    #[cfg(feature = "mqtt-map")]
+    txt_override: Option<std::net::SocketAddrV4>,
     scheme: TunnelScheme,
     addr: url::Url,
     bind_addrs: Vec<SocketAddr>,
@@ -46,6 +48,8 @@ impl DnsTunnelConnector {
     pub fn new(addr: url::Url, global_ctx: ArcGlobalCtx) -> Self {
         Self {
             scheme: (&addr).try_into().unwrap(),
+            #[cfg(feature = "mqtt-map")]
+            txt_override: None,
             addr,
             bind_addrs: Vec::new(),
             global_ctx,
@@ -58,6 +62,16 @@ impl DnsTunnelConnector {
         &self,
         domain_name: &str,
     ) -> Result<Box<dyn TunnelConnector>, Error> {
+        #[cfg(feature = "mqtt-map")]
+        if let Some(addr) = self.txt_override {
+            tracing::info!("Using authenticated MQTT map for TXT dial");
+            return create_connector_by_url(
+                &format!("tcp://{addr}"),
+                &self.global_ctx,
+                self.ip_version,
+            )
+            .await;
+        }
         let txt_data = resolve_txt_record(domain_name)
             .await
             .with_context(|| format!("resolve txt record failed, domain_name: {}", domain_name))?;
@@ -164,6 +178,11 @@ impl DnsTunnelConnector {
 
 #[async_trait::async_trait]
 impl super::TunnelConnector for DnsTunnelConnector {
+    #[cfg(feature = "mqtt-map")]
+    fn set_txt_override(&mut self, addr: Option<std::net::SocketAddrV4>) {
+        self.txt_override = addr;
+    }
+
     async fn connect(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
         let mut conn = match self.scheme {
             TunnelScheme::Txt => self

@@ -47,6 +47,8 @@ enum RetryState {
 
 #[derive(Default)]
 struct PeerRetry {
+    #[cfg(feature = "mqtt-map")]
+    mapping: crate::mqtt_map::Retry,
     backoff: Backoff,
     state: RetryState,
 }
@@ -70,6 +72,8 @@ impl PeerRetry {
             RetryState::WaitingUntil(deadline) => now >= deadline,
             RetryState::ConnectedSince(start) if now.duration_since(start) >= STABLE_LINK => {
                 self.backoff.reset();
+                #[cfg(feature = "mqtt-map")]
+                self.mapping.stable();
                 self.state = RetryState::Ready;
                 true
             }
@@ -275,7 +279,16 @@ impl ManualConnectorManager {
                         // Waiting URLs remain visible as disconnected and can be removed.
                         // Drop the map guard before removing the entry or spawning work.
                         let ready = data.connectors.get_mut(&dead_url)
-                            .is_some_and(|mut retry| retry.ready_after_disconnect(Instant::now()));
+                            .is_some_and(|mut retry| {
+                                if retry.ready_after_disconnect(Instant::now()) {
+                                    return true;
+                                }
+                                #[cfg(feature = "mqtt-map")]
+                                if retry.mapping.changed(&dead_url) {
+                                    return true;
+                                }
+                                false
+                            });
                         if !ready || !data.reconnecting.insert(dead_url.clone()) {
                             continue;
                         }
@@ -287,7 +300,7 @@ impl ManualConnectorManager {
                         let sender = reconn_result_send.clone();
 
                         tasks.lock().unwrap().spawn(async move {
-                            let ret = Self::conn_reconnect(data_clone.clone(), dead_url.clone()).await;
+                            let ret = Self::conn_reconnect(data_clone.clone(), dead_url.clone(), &mut retry).await;
                             if ret.is_ok() {
                                 retry.state = RetryState::ConnectedSince(Instant::now());
                             } else {
@@ -352,6 +365,7 @@ impl ManualConnectorManager {
     async fn conn_reconnect_with_ip_version(
         data: Arc<ConnectorManagerData>,
         dead_url: url::Url,
+        _mapped: Option<std::net::SocketAddrV4>,
         ip_version: IpVersion,
         started_at: Instant,
         total_timeout: Duration,
@@ -364,6 +378,12 @@ impl ManualConnectorManager {
         )
         .await?;
 
+        #[cfg(feature = "mqtt-map")]
+        let connector = {
+            let mut connector = connector;
+            connector.set_txt_override(_mapped);
+            connector
+        };
         data.global_ctx
             .issue_event(GlobalCtxEvent::Connecting(connector.remote_url()));
         tracing::info!("reconnect try connect... conn: {:?}", connector);
@@ -400,7 +420,12 @@ impl ManualConnectorManager {
     async fn conn_reconnect(
         data: Arc<ConnectorManagerData>,
         dead_url: url::Url,
+        _retry: &mut PeerRetry,
     ) -> Result<ReconnResult, Error> {
+        #[cfg(feature = "mqtt-map")]
+        let mapped = _retry.mapping.begin(&dead_url);
+        #[cfg(not(feature = "mqtt-map"))]
+        let mapped = None;
         tracing::info!("reconnect: {}", dead_url);
 
         let mut ip_versions = vec![];
@@ -459,6 +484,7 @@ impl ManualConnectorManager {
             let ret = Self::conn_reconnect_with_ip_version(
                 data.clone(),
                 dead_url.clone(),
+                mapped,
                 ip_version,
                 started_at,
                 Self::reconnect_timeout(&dead_url),
