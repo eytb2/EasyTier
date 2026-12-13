@@ -303,9 +303,11 @@ impl RestfulServer {
             app
         };
 
-        if self.feature_flags.home_web {
-            app = app.layer(axum_mw::from_fn(home_web_access));
-        }
+        let app = if self.feature_flags.home_web {
+            app.layer(axum_mw::from_fn(home_web_access))
+        } else {
+            app
+        };
 
         let serve_task = AbortOnDropHandle::new(tokio::spawn(async move {
             let service = app.into_make_service_with_connect_info::<SocketAddr>();
