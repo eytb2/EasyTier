@@ -293,18 +293,20 @@ mod tests {
         let otp = code(&key, now() / 30);
         let (a, b) = tokio::join!(verify(&db, id, &otp), verify(&db, id, &otp));
         assert_ne!(a.is_ok(), b.is_ok());
+        let recovery = BASE32_NOPAD.encode(&[7; 10]);
+        assert_eq!(recovery.len(), 16);
         sqlx::query("INSERT INTO web_recovery VALUES (?,?)")
             .bind(id)
-            .bind(recovery_hash("unused"))
+            .bind(recovery_hash(&recovery))
             .execute(&db.inner())
             .await
             .unwrap();
-        assert!(verify(&db, id, "unused").await.is_ok());
+        assert!(verify(&db, id, &recovery).await.is_ok());
         for _ in 0..5 {
-            assert_eq!(verify(&db, id, "unused").await, Err(INVALID));
+            assert_eq!(verify(&db, id, &recovery).await, Err(INVALID));
         }
         assert_eq!(
-            verify(&db, id, "unused").await,
+            verify(&db, id, &recovery).await,
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
     }
