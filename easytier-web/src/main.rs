@@ -27,6 +27,7 @@ use mimalloc::MiMalloc;
 mod client_manager;
 mod db;
 mod migrator;
+mod mqtt;
 mod restful;
 mod webhook;
 

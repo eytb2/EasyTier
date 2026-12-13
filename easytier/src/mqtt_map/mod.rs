@@ -3,26 +3,27 @@
 //! affect dialing, and it never supplies a URL, credentials or retry policy.
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
 use url::Url;
 
+pub mod managed;
 mod subscriber;
 const MAX_AGE: u64 = 86400;
 const MIN_EARLY: Duration = Duration::from_secs(5);
-static MAP: OnceLock<Routes> = OnceLock::new();
+static MAP: LazyLock<watch::Sender<Option<Arc<Routes>>>> = LazyLock::new(|| watch::channel(None).0);
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+pub struct Config {
     host: String,
     port: u16,
     client_id: String,
@@ -193,6 +194,7 @@ impl Routes {
             return;
         }
         self.latest.send_replace(Some(map));
+        MAP.send_modify(|_| {});
         tracing::info!(via, "MQTT map authenticated");
     }
 }
@@ -218,6 +220,14 @@ fn load(path: PathBuf) -> Option<(Config, [u8; 32], PathBuf, Routes)> {
     }
     let cfg: Config = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
     let key = cfg.validate()?;
+    prepare(cfg, key, path)
+}
+
+fn prepare(
+    cfg: Config,
+    key: [u8; 32],
+    path: PathBuf,
+) -> Option<(Config, [u8; 32], PathBuf, Routes)> {
     let mut cache = path.into_os_string();
     cache.push(".etb1");
     let cache = PathBuf::from(cache);
@@ -237,17 +247,26 @@ fn load(path: PathBuf) -> Option<(Config, [u8; 32], PathBuf, Routes)> {
     Some((cfg, key, cache, routes))
 }
 
-pub(crate) fn start() {
+fn launch(
+    (cfg, key, cache, routes): (Config, [u8; 32], PathBuf, Routes),
+) -> tokio::task::JoinHandle<()> {
+    let routes = Arc::new(routes);
+    MAP.send_replace(Some(routes.clone()));
+    tokio::spawn(subscriber::run(cfg, key, cache, routes))
+}
+
+pub(crate) fn start(server: Option<&str>, machine: Option<&str>) {
     let Some(path) = std::env::var_os("EASYTIER_MQTT_CONFIG") else {
+        if let Some(server) = server {
+            managed::start(server, machine);
+        }
         return;
     };
-    let Some((cfg, key, cache, routes)) = load(PathBuf::from(path)) else {
+    let Some(settings) = load(PathBuf::from(path)) else {
         tracing::warn!("MQTT map configuration or checkpoint invalid; using DNS");
         return;
     };
-    if MAP.set(routes).is_ok() {
-        tokio::spawn(subscriber::run(cfg, key, cache));
-    }
+    drop(launch(settings));
 }
 
 // A failed authenticated address (including a handshake failure) gets a DNS
@@ -261,7 +280,7 @@ pub(crate) struct Retry {
 
 impl Retry {
     fn current(url: &Url) -> Option<SocketAddrV4> {
-        MAP.get()?.endpoint(url)
+        MAP.borrow().as_ref()?.endpoint(url)
     }
     pub(crate) fn stable(&mut self) {
         self.last_dial = None;
@@ -291,11 +310,7 @@ impl Retry {
         self.allow(Self::current(url), Instant::now())
     }
     pub(crate) async fn wait(&mut self, url: &Url, delay: Duration) {
-        let Some(map) = MAP.get() else {
-            tokio::time::sleep(delay).await;
-            return;
-        };
-        let mut updates = map.latest.subscribe();
+        let mut updates = MAP.subscribe();
         let _ = tokio::time::timeout(delay, async {
             // Do not bypass the original first-retry floor.
             let remaining = self

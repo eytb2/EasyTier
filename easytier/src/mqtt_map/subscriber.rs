@@ -1,5 +1,6 @@
-use super::{Config, MAP};
+use super::{Config, Routes, managed::SUBSCRIBED};
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, SubscribeReasonCode, Transport};
+use std::sync::atomic::Ordering;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -47,6 +48,7 @@ async fn readback(cfg: &Config) -> Option<String> {
 }
 
 async fn session(
+    routes: &Routes,
     cfg: &Config,
     key: &[u8; 32],
     cache: &Path,
@@ -72,7 +74,6 @@ async fn session(
     }
     let (client, mut events) = AsyncClient::new(options, 4);
     events.network_options.set_connection_timeout(10);
-    let routes = MAP.get().ok_or(())?;
     client
         .try_subscribe(&cfg.topic, QoS::AtLeastOnce)
         .map_err(|_| ())?;
@@ -98,6 +99,7 @@ async fn session(
     .await
     .map_err(|_| ())??;
     *subscribed = Some(Instant::now());
+    SUBSCRIBED.store(true, Ordering::Relaxed);
     tracing::info!("MQTT map subscribed");
     let mut fetch = cfg.bemfa_uid.is_some() && Instant::now() >= *next_read;
     if fetch {
@@ -144,12 +146,13 @@ async fn session(
     }
 }
 
-pub(super) async fn run(cfg: Config, key: [u8; 32], cache: PathBuf) {
+pub(super) async fn run(cfg: Config, key: [u8; 32], cache: PathBuf, routes: Arc<Routes>) {
     let mut fails = 0usize;
     let mut next_read = Instant::now();
     loop {
         let mut subscribed = None;
-        let _ = session(&cfg, &key, &cache, &mut subscribed, &mut next_read).await;
+        let _ = session(&routes, &cfg, &key, &cache, &mut subscribed, &mut next_read).await;
+        SUBSCRIBED.store(false, Ordering::Relaxed);
         if subscribed.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
             fails = 0;
         }

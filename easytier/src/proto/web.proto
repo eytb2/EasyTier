@@ -22,9 +22,24 @@ message HeartbeatRequest {
   repeated common.UUID running_network_instances = 7;
   DeviceOsInfo device_os = 8;
   bool support_config_source = 9;
+  MqttReport mqtt = 10;
 }
 
-message HeartbeatResponse {}
+message MqttReport {
+  string public_key = 1;
+  string revision = 2;
+  bool subscribed = 3;
+  bool fresh_map = 4;
+  string challenge = 5;
+  bool pinned = 6;
+}
+
+message HeartbeatResponse {
+  // Missing = unchanged/legacy. Explicit empty string = revoke.
+  optional string mqtt_envelope = 1;
+  string mqtt_signer = 2;
+  string mqtt_signature = 3;
+}
 
 message GetFeatureRequest {}
 

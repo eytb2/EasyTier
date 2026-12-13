@@ -1,5 +1,6 @@
 mod auth;
 pub(crate) mod captcha;
+mod mqtt;
 mod network;
 pub(crate) mod oidc;
 mod rpc;
@@ -266,6 +267,7 @@ impl RestfulServer {
         };
 
         let mut app = Router::new()
+            .route("/api/v1/mqtt", get(mqtt::list).put(mqtt::update))
             .route("/api/v1/summary", get(Self::handle_get_summary))
             .route("/api/v1/sessions", get(Self::handle_list_all_sessions))
             .merge(NetworkApi::build_route())

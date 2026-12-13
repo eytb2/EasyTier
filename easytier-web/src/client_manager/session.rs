@@ -80,6 +80,7 @@ pub struct Location {
 
 #[derive(Debug)]
 pub struct SessionData {
+    pub(super) encrypted: bool,
     storage: WeakRefStorage,
     feature_flags: Arc<FeatureFlags>,
     webhook_config: SharedWebhookConfig,
@@ -104,6 +105,7 @@ impl SessionData {
         let (tx, _rx1) = broadcast::channel(2);
 
         SessionData {
+            encrypted: false,
             storage,
             feature_flags,
             webhook_config,
@@ -289,13 +291,13 @@ impl SessionRpcService {
 
     async fn handle_heartbeat(
         &self,
-        req: HeartbeatRequest,
+        mut req: HeartbeatRequest,
     ) -> rpc_types::error::Result<HeartbeatResponse> {
         let mut data = self.data.write().await;
 
         let Ok(storage) = Storage::try_from(data.storage.clone()) else {
             tracing::error!("Failed to get storage");
-            return Ok(HeartbeatResponse {});
+            return Ok(HeartbeatResponse::default());
         };
 
         let machine_id: uuid::Uuid = req.machine_id.map(Into::into).ok_or(anyhow::anyhow!(
@@ -397,6 +399,14 @@ impl SessionRpcService {
             data.applied_config_revision = Some(webhook_config_revision);
         }
 
+        if let Some(bound) = &data.storage_token
+            && (bound.user_id != user_id || bound.machine_id != machine_id)
+        {
+            return Err(anyhow::anyhow!("Web session identity changed").into());
+        }
+        if !data.encrypted || req.mqtt.as_ref().is_some_and(|r| !crate::mqtt::valid(r)) {
+            req.mqtt = None;
+        }
         if data.req.replace(req.clone()).is_none() {
             assert!(data.storage_token.is_none());
             data.storage_token = Some(StorageToken {
@@ -430,15 +440,28 @@ impl SessionRpcService {
 
         let Ok(report_time) = chrono::DateTime::<chrono::Local>::from_str(&req.report_time) else {
             tracing::error!("Failed to parse report time: {:?}", req.report_time);
-            return Ok(HeartbeatResponse {});
+            return Ok(HeartbeatResponse::default());
         };
         storage.update_client(
             data.storage_token.as_ref().unwrap().clone(),
             report_time.timestamp(),
         );
 
+        let mut report = req.mqtt.clone();
+        if let Some(r) = &mut report {
+            easytier::mqtt_map::managed::bind_challenge(r, &req.user_token, machine_id);
+        }
         let _ = data.notifier.send(req);
-        Ok(HeartbeatResponse {})
+        drop(data);
+        if let Some(report) = report {
+            // Missing configuration or a transient DB error must never disrupt ET.
+            return Ok(
+                crate::mqtt::deliver(storage.db(), user_id, machine_id, &report)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(HeartbeatResponse::default())
     }
 }
 

@@ -9,7 +9,7 @@ mod arch;
 mod gateway;
 pub mod instance;
 #[cfg(feature = "mqtt-map")]
-mod mqtt_map;
+pub mod mqtt_map;
 mod peer_center;
 mod vpn_portal;
 

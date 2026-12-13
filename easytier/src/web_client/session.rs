@@ -26,6 +26,7 @@ use super::controller::Controller;
 
 #[derive(Debug, Clone)]
 struct HeartbeatCtx {
+    encrypted: bool,
     notifier: Arc<broadcast::Sender<HeartbeatResponse>>,
     successful: Arc<AtomicU32>,
 }
@@ -49,6 +50,7 @@ impl Session {
 
         let (tx, _rx1) = broadcast::channel(2);
         let heartbeat_ctx = HeartbeatCtx {
+            encrypted: false,
             notifier: Arc::new(tx),
             successful: Arc::new(AtomicU32::new(0)),
         };
@@ -60,6 +62,10 @@ impl Session {
             heartbeat_started: std::sync::atomic::AtomicBool::new(false),
             tasks: Mutex::new(JoinSet::new()),
         }
+    }
+
+    pub(super) fn mark_encrypted(&mut self) {
+        self.heartbeat_ctx.encrypted = true;
     }
 
     fn heartbeat_routine(
@@ -99,6 +105,10 @@ impl Session {
                     report_time: chrono::Local::now().to_rfc3339(),
                     device_os: Some(device_os.clone()),
                     support_config_source: true,
+                    #[cfg(feature = "mqtt-map")]
+                    mqtt: crate::mqtt_map::managed::report(ctx.encrypted).await,
+                    #[cfg(not(feature = "mqtt-map"))]
+                    mqtt: None,
 
                     running_network_instances: controller
                         .list_network_instance_ids()
@@ -115,8 +125,16 @@ impl Session {
                         tracing::error!("heartbeat failed: {:?}", e);
                         break;
                     }
-                    Ok(resp) => {
-                        tracing::debug!("heartbeat response: {:?}", resp);
+                    Ok(mut resp) => {
+                        tracing::debug!("heartbeat response: ok");
+                        #[cfg(feature = "mqtt-map")]
+                        if ctx.encrypted
+                            && let Some(mut report) = req.mqtt
+                        {
+                            crate::mqtt_map::managed::bind_challenge(&mut report, &token, mid);
+                            crate::mqtt_map::managed::receive(&report, &resp).await;
+                        }
+                        resp.mqtt_envelope = None;
                         ctx.successful.fetch_add(1, Ordering::Relaxed);
                         let _ = ctx.notifier.send(resp);
                     }

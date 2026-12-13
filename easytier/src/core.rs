@@ -1335,7 +1335,7 @@ async fn run_main(cli: Cli) -> anyhow::Result<()> {
     defer!(dump_profile(0););
     log::init(&cli.logging_options, true)?;
     #[cfg(feature = "mqtt-map")]
-    crate::mqtt_map::start();
+    crate::mqtt_map::start(cli.config_server.as_deref(), cli.machine_id.as_deref());
 
     let manager = Arc::new(NetworkInstanceManager::new().with_config_path(cli.config_dir.clone()));
 

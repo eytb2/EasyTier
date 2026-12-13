@@ -33,6 +33,7 @@ impl Db {
         let db = Self::prepare_db(db_path.to_string().as_str()).await?;
         let orm_db = SqlxSqliteConnector::from_sqlx_sqlite_pool(db.clone());
         migrator::Migrator::up(&orm_db, None).await?;
+        crate::mqtt::init(&db).await?;
 
         Ok(Self {
             db_path: db_path.to_string(),

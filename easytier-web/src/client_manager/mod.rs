@@ -132,6 +132,7 @@ impl ClientManager {
                     feature_flags.clone(),
                     webhook_config.clone(),
                 );
+                session.data().write().await.encrypted = secure;
                 session.serve(tunnel).await;
                 sessions.insert(client_url, Arc::new(session));
             }
@@ -207,7 +208,7 @@ impl ClientManager {
         s.data().read().await.location().cloned()
     }
 
-    fn db(&self) -> &Db {
+    pub(crate) fn db(&self) -> &Db {
         self.storage.db()
     }
 
