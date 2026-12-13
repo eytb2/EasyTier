@@ -13,6 +13,7 @@ import MainPage from './components/MainPage.vue'
 import Login from './components/Login.vue'
 import DeviceList from './components/DeviceList.vue'
 import DeviceManagement from './components/DeviceManagement.vue'
+import MqttSettings from './components/MqttSettings.vue'
 import Dashboard from './components/Dashboard.vue'
 import DialogService from 'primevue/dialogservice';
 import ToastService from 'primevue/toastservice';
@@ -43,6 +44,11 @@ const routes = [
                 alias: 'dashboard',
                 name: 'dashboard',
                 component: Dashboard,
+            },
+            {
+                path: 'mqtt',
+                name: 'mqtt',
+                component: MqttSettings,
             },
             {
                 path: 'deviceList',

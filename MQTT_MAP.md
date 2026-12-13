@@ -1,11 +1,51 @@
 # Optional MQTT endpoint discovery for easytier-core
 
-The default build includes `mqtt-map`. Networking is unchanged until the Core
-process receives an `EASYTIER_MQTT_CONFIG` environment variable with a path to a
-private JSON file. No helper daemon or local HTTP listener is needed. The
-publisher still runs at the NAT gateway.
+The default build includes `mqtt-map`. A subscription starts only after a Web
+grant or an explicit local configuration. The publisher still runs at the NAT
+gateway. No helper daemon or additional listener is needed.
 
-## Configure one subscriber per process
+## Configure through Web
+
+1. Back up the Web database. Upgrade the Web binary and dashboard together
+   (or use `easytier-web-embed`). Keep an independent route to the management
+   server. Upgrade a noncritical Core first.
+2. Start Core with `-w txt://config.example.net/<token> --secure-mode true`.
+   The first connection needs working DNS. Leave `EASYTIER_MQTT_CONFIG` unset.
+   An explicit local path takes priority even if the file cannot be opened.
+3. Open the embedded dashboard over same-origin HTTPS or a localhost SSH
+   forward. Preserve the Host header behind a reverse proxy. Sign in and open
+   MQTT. Compare the full public key with the Core log before selecting a
+   device. The machine ID and login token alone do not establish device
+   ownership. Select all applies to the displayed devices only.
+4. Enter the parameters below. In Bemfa mode the UID supplies the client ID
+   and enables HTTPS readback. In generic mode a device-specific suffix is
+   appended to the client ID prefix. Save to replace the profile and enable
+   the selected devices. The connection check reads actual device heartbeats.
+   It never opens a second broker session. Allow one 60-second heartbeat
+   for delivery and another for status. TLS and DNS fallback stay enabled.
+5. Disable pauses delivery and removes the Core's cached profile on the next
+   encrypted heartbeat. Enable reuses the sealed copy on Web. Remove also
+   deletes the server copy. Offline devices keep their last profile until
+   reconnecting. Rotate shared credentials if a device has been lost.
+
+Web stores public settings and an X25519/HKDF/AES-GCM envelope per device.
+Credentials are write-only. Enter them again to change settings or add devices.
+The first encrypted management connection to a supporting Web server pins its
+Ed25519 key (trust on first use). Establish it on a trusted path. The signing
+key lives in the Web database. Preserve it across upgrades. Changing it requires
+deliberately resetting the corresponding Core pin after verifying the new server.
+The pin applies only to these MQTT updates.
+
+Core stores `device.key`, `web.pub`, `profile.sealed` and encrypted checkpoints
+under `mqtt/<scope>/` in its machine-ID data directory, scoped by the exact
+Web URL and explicit machine ID. Protect and persist that directory. Never
+clone it to another client. On Linux it normally lives under
+`$XDG_DATA_HOME/easytier`, `$HOME/.local/share/easytier` or `/var/lib/easytier`.
+Reboots can restore MQTT and the last valid map before contacting Web.
+An older Web sends no updates. Disabling on Web before downgrade avoids
+leaving a cached subscription active.
+
+## Configure one subscriber per process with a local file
 
 Use an absolute path in a private directory writable by the service account.
 Use mode 0600 on Unix, or a user-only ACL on Windows. Keep credentials out of
@@ -62,7 +102,7 @@ Core process share the same two mappings.
   writable for new addresses to be accepted. Expired entries still protect
   against replay. Use a new path for a new topic or key. Invalid configuration
   or a corrupt checkpoint disables this feature, preserving normal DNS.
-* To disable, unset EASYTIER_MQTT_CONFIG and restart the client when safe.
+* To switch from manual to Web management, unset EASYTIER_MQTT_CONFIG and restart when safe.
   Deploy on a noncritical client first. Keep the normal TXT publisher running.
 
 ## ETB1 format

@@ -32,6 +32,28 @@ export interface RegisterData {
     captcha: string;
 }
 
+export interface MqttTarget {
+    machine: string;
+    public_key: string;
+}
+
+export interface MqttDevice {
+    target: MqttTarget;
+    hostname: string | null;
+    enabled: boolean;
+    applied: boolean;
+    subscribed: boolean;
+    fresh_map: boolean;
+    description: {
+        host: string;
+        port: number;
+        topic: string;
+        node: string;
+        conf: string;
+        bemfa: boolean;
+    } | null;
+}
+
 export interface Summary {
     device_count: number;
 }
@@ -103,6 +125,26 @@ export class ApiClient {
             }
             return Promise.reject(error);
         });
+    }
+
+    // Use same-origin fetch so the general Axios interceptor never logs credentials.
+    public mqttOriginAllowed(): boolean {
+        return window.isSecureContext && new URL(this.client.defaults.baseURL!).origin === location.origin;
+    }
+
+    public async mqttDevices(): Promise<MqttDevice[]> {
+        const response = await fetch(this.client.defaults.baseURL + '/mqtt', { credentials: 'include', cache: 'no-store' });
+        if (!response.ok) throw new Error();
+        return response.json();
+    }
+
+    public async mqttUpdate(targets: MqttTarget[], action: string, config?: object) {
+        if (!this.mqttOriginAllowed()) throw new Error();
+        const response = await fetch(this.client.defaults.baseURL + '/mqtt', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targets, action, config }), mode: 'same-origin', redirect: 'error',
+        });
+        if (!response.ok) throw new Error(String(response.status));
     }
 
     // 注册
