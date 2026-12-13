@@ -27,6 +27,11 @@ const dialog = useDialog();
 const userMenu = ref();
 const userMenuItems = ref([
     {
+        label: '双因素认证 (2FA)',
+        icon: 'pi pi-shield',
+        command: () => router.push({ name: 'security' }),
+    },
+    {
         label: t('web.main.change_password'),
         icon: 'pi pi-key',
         command: () => {

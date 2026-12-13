@@ -13,23 +13,62 @@ gateway. No helper daemon or additional listener is needed.
    The first connection needs working DNS. Leave `EASYTIER_MQTT_CONFIG` unset.
    An explicit local path takes priority even if the file cannot be opened.
 3. Open the embedded dashboard over same-origin HTTPS or a localhost SSH
-   forward. Preserve the Host header behind a reverse proxy. Sign in and open
-   MQTT. Compare the full public key with the Core log before selecting a
-   device. The machine ID and login token alone do not establish device
-   ownership. Select all applies to the displayed devices only.
-4. Enter the parameters below. In Bemfa mode the UID supplies the client ID
-   and enables HTTPS readback. In generic mode a device-specific suffix is
-   appended to the client ID prefix. Save to replace the profile and enable
-   the selected devices. The connection check reads actual device heartbeats.
-   It never opens a second broker session. Allow one 60-second heartbeat
-   for delivery and another for status. TLS and DNS fallback stay enabled.
-5. Disable pauses delivery and removes the Core's cached profile on the next
+   forward. Preserve the Host header behind a reverse proxy. Make sure the
+   API address on the login page matches the page origin.
+4. Sign in, open MQTT and save the account defaults once. The Bemfa UID
+   supplies the client ID and enables HTTPS readback. Generic brokers get a
+   device-specific client ID suffix. Updating defaults updates all trusted
+   devices without re-enabling disabled devices. You can import an existing
+   local JSON configuration in the browser. Check the topic and endpoint
+   before saving. A generic client ID becomes a prefix.
+5. Keep existing `-w` scripts and persistent Core state. Upgrade the Core,
+   compare the full public key with its log, select the new device and click
+   Trust. The account name only selects the account. The device proves
+   possession of its local X25519 key over the current Noise session. Web
+   pins that key for the account and machine ID. Trust provisions MQTT only.
+   Use device management separately to assign and enable networks. Verify
+   each device before batch approval. Allow one 60-second heartbeat for
+   delivery and another for status. TLS and DNS fallback stay enabled.
+6. Disable pauses delivery and removes the Core's cached profile on the next
    encrypted heartbeat. Enable reuses the sealed copy on Web. Remove also
    deletes the server copy. Offline devices keep their last profile until
    reconnecting. Rotate shared credentials if a device has been lost.
 
+Existing per-device profiles keep working independently until explicitly
+trusted. They cannot be converted to account defaults without entering the
+original credentials once. A trusted machine ID requires the same private key
+and a proof-capable Core on reconnect. Before reverting a trusted device to an
+old build, changing its Web URL, enabling a manual file or wiping its state,
+remove trust over a separate management connection. Removing MQTT trust
+does not disable any ET network. Disable the network separately first when
+retiring a device. Unenrolled legacy network configurations retain their prior
+behavior. This feature does not provide a network-wide admission policy.
+
 Web stores public settings and an X25519/HKDF/AES-GCM envelope per device.
-Credentials are write-only. Enter them again to change settings or add devices.
+Credentials are write-only. The account defaults and TOTP secrets use
+AES-256-GCM with a separate random key in `<database>.web-key`. Back up the
+database consistently, including WAL changes, and protect the key separately.
+Keep the DB, sidecars and directory private to the service account. Ensure
+the key is writable at first startup and mode 0600 on Unix. Never replace
+the key with a new one when restoring a database containing encrypted data.
+
+## Optional two-factor login
+
+Use the account menu to open 2FA. Sign in via the same secure origin,
+confirm the local password, scan the locally generated QR code, enter
+the 6-digit code and save the eight single-use recovery codes offline.
+The setup ticket expires after ten minutes. Verification uses 30-second
+TOTP periods, accepts adjacent periods for clock drift and consumes each
+code once. Wait for a fresh code after enrollment. Five failed attempts
+in a five-minute window temporarily block verification. Enabling or removing
+2FA invalidates old sessions. A recovery code can replace the second factor
+with the password. Disabling requires a separate unused code and password.
+Enrolled accounts must use local login. OIDC cannot bypass 2FA. Existing
+internal token APIs are independent of browser login. Core reconnection
+requires no interactive factor.
+
+## Web identity and cache
+
 The first encrypted management connection to a supporting Web server pins its
 Ed25519 key (trust on first use). Establish it on a trusted path. The signing
 key lives in the Web database. Preserve it across upgrades. Changing it requires

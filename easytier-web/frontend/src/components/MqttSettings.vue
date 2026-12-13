@@ -8,12 +8,14 @@ const props = defineProps<{ api: ApiClient }>()
 const writable = props.api.mqttOriginAllowed()
 const rows = ref<MqttDevice[]>([])
 const selected = ref<string[]>([])
+const defaults = ref<MqttDevice['description']>(null)
+const editing = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const bemfa = ref(true)
 const form = reactive({
-    host: 'bemfa.com', port: 9503, topic: 'etmaplab', node: '', conf: '',
+    host: 'mqtt.bemfa.com', port: 9503, topic: 'etmaplab', node: '', conf: '',
     client_id: 'et', username: '', password: '', key: '', uid: ''
 })
 const id = (row: MqttDevice) => row.target.machine + '/' + row.target.public_key
@@ -30,12 +32,34 @@ function status(row: MqttDevice) {
     if (!row.subscribed) return row.fresh_map ? '重连中 · 缓存有效' : '等待订阅'
     return row.fresh_map ? '已订阅 · 地址有效' : '已订阅 · 等待有效地址'
 }
-function copySettings(row: MqttDevice) {
-    const cfg = row.description
+function copySettings(cfg: MqttDevice['description']) {
+    editing.value = true
     if (!cfg) return
     bemfa.value = cfg.bemfa
     Object.assign(form, { host: cfg.host, port: cfg.port, topic: cfg.topic, node: cfg.node, conf: cfg.conf,
         username: '', password: '', uid: '', key: '', client_id: 'et' })
+}
+async function importConfig(event: Event) {
+    const input = event.target as HTMLInputElement
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file) return
+    try {
+        if (file.size > 16384) throw new Error()
+        const data = JSON.parse(await file.text())
+        const uid = data.bemfa_uid || data.uid || ''
+        const values = [data.host, data.node, data.conf, data.key, uid || data.client_id]
+        if (values.some(value => typeof value !== 'string' || !value)) throw new Error()
+        if (!uid && (!data.port || !data.topic)) throw new Error()
+        bemfa.value = Boolean(uid)
+        Object.assign(form, { host: data.host, node: data.node, conf: data.conf,
+            key: data.key, uid, client_id: uid ? 'et' : data.client_id, topic: data.topic || 'etmaplab',
+            port: data.port || 9503, username: data.username || '', password: data.password || '' })
+        notice.value = '已在本机填入参数。请核对主机、端口和主题后保存。'
+        error.value = ''
+    } catch {
+        error.value = '文件格式错误，请选择 MQTT 的 client.json 或巴法云观察程序的 config.json。'
+    }
 }
 let timer: number | undefined
 let generation = 0
@@ -58,7 +82,9 @@ async function refresh(check = false) {
     }
 }
 async function submit(action: string) {
-    if (!targets.value.length || !writable || busy.value) return
+    if ((action !== 'save' && !targets.value.length) || !writable || busy.value) return
+    if (action === 'trust' && !window.confirm('已核对所选设备的公钥？信任后将下发全局配置，只有持有对应私钥的 Core 才能继续使用该机器 ID。')) return
+    if (action === 'save' && defaults.value && !window.confirm('更新全局配置并同步到已信任设备？停用状态将保留。')) return
     if (action === 'remove' && !window.confirm('撤销勾选设备的授权并删除 Web 中的配置？')) return
     error.value = notice.value = ''
     busy.value = true
@@ -66,9 +92,18 @@ async function submit(action: string) {
     const config = { host, port, topic, node, conf, key,
         ...(bemfa ? { client_id: uid, bemfa_uid: uid } : { client_id, ...(username ? { username, password } : {}) }) }
     try {
-        await props.api.mqttUpdate(targets.value.map(r => r.target), action, action === 'install' ? config : undefined)
+        if (action === 'save') {
+            await props.api.securityRequest('/mqtt/default', 'PUT', config)
+            defaults.value = await props.api.securityRequest('/mqtt/default')
+            editing.value = false
+        } else {
+            await props.api.mqttUpdate(targets.value.map(r => r.target), action)
+            selected.value = []
+        }
         form.uid = form.password = form.username = form.key = ''
-        notice.value = '已保存。在线设备将在下次心跳应用变更，通常不超过 60 秒，状态确认再等一次心跳。'
+        notice.value = action === 'save'
+            ? '已保存。新设备请核对公钥后点击「信任设备」。'
+            : '已保存。在线设备将在下次心跳应用变更，通常不超过 60 秒，状态确认再等一次心跳。'
         await refresh()
     } catch (e) {
         error.value = e instanceof Error && e.message === '422'
@@ -78,7 +113,13 @@ async function submit(action: string) {
         busy.value = false
     }
 }
-onMounted(() => {
+onMounted(async () => {
+    if (writable) {
+        try {
+            defaults.value = await props.api.securityRequest('/mqtt/default')
+            editing.value = !defaults.value
+        } catch { error.value = '全局设置读取失败，请检查 Web 版本并重新登录。' }
+    }
     refresh()
     timer = window.setInterval(() => { if (!busy.value && !document.hidden) refresh() }, 15000)
 })
@@ -88,16 +129,22 @@ onUnmounted(() => window.clearInterval(timer))
 <template>
     <div class="space-y-4">
         <h1 class="text-xl font-semibold">MQTT 打洞地址同步</h1>
-        <p>按设备下发，所有网络共享。只连接 TLS，地址过期或连接失败时保留 DNS 回退。</p>
+        <p>全局配置只需保存一次。新设备首次信任后自动订阅，是否参与组网仍由设备管理中的网络开关控制。</p>
+        <div v-if="defaults" class="flex flex-wrap gap-3 items-center">
+            <strong>全局配置</strong>
+            <span class="break-all">{{ defaults.host }}:{{ defaults.port }} · {{ defaults.topic }}</span>
+            <Button size="small" outlined label="修改全局配置" @click="copySettings(defaults)" />
+        </div>
         <Message v-if="!writable" severity="warn">当前只读。请使用同源 HTTPS 或 SSH 转发到 localhost 打开内嵌面板。</Message>
         <Message v-if="error" severity="error">{{ error }}</Message>
         <Message v-if="notice" severity="info">{{ notice }}</Message>
         <Card>
             <template #title>设备授权</template>
             <template #content>
-                <p class="mb-3">请与 Core 日志中的公钥核对后勾选。新设备不会自动获权，本地文件优先的设备不参与下发。</p>
+                <p class="mb-3">请核对 Core 日志中的公钥。旧版单独下发的配置继续生效，点击信任后改为跟随全局配置。本地文件仍优先。</p>
                 <div class="flex flex-wrap gap-3 items-center">
                     <label><input v-model="all" type="checkbox"> 全选当前设备（{{ targets.length }}/{{ rows.length }}）</label>
+                    <Button size="small" label="信任设备" :disabled="!defaults || busy || !targets.length || targets.some(r => !r.verified || r.trusted)" @click="submit('trust')" />
                     <Button size="small" outlined label="检查连接" @click="refresh(true)" />
                     <Button v-for="[action, label] in [['enable','启用'], ['disable','停用'], ['remove','撤销授权']]"
                         :key="action" size="small" outlined :label="label" :severity="action === 'remove' ? 'danger' : 'secondary'"
@@ -108,19 +155,23 @@ onUnmounted(() => window.clearInterval(timer))
                     <label class="grow min-w-0">
                         <input v-model="selected" type="checkbox" :value="id(row)">
                         <strong> {{ row.hostname || row.target.machine }} </strong>
-                        <span class="text-sm">{{ status(row) }}</span>
+                        <span class="text-sm">{{ row.trusted ? '已信任' : row.verified ? '待信任' : row.hostname ? '请升级 Core' : '未验证' }} · {{ status(row) }}</span>
+                        <code class="block text-xs break-all">{{ row.target.machine }}</code>
                         <code class="block break-all text-xs mt-1">{{ row.target.public_key }}</code>
                         <span v-if="row.description" class="block text-sm break-all">{{ row.description.host }}:{{ row.description.port }} · {{ row.description.topic }}</span>
                     </label>
-                    <Button v-if="row.description" size="small" text label="填入公开参数" @click="copySettings(row)" />
+                    <Button v-if="row.description && writable" size="small" text label="填入公开参数" @click="copySettings(row.description)" />
                 </div>
             </template>
         </Card>
-        <Card v-if="writable">
-            <template #title>为勾选设备设置参数</template>
+        <Card v-if="writable && editing">
+            <template #title>账号全局 MQTT 配置</template>
             <template #content>
-                <form autocomplete="off" @submit.prevent="submit('install')">
-                    <label><input v-model="bemfa" type="checkbox" @change="form.port = bemfa ? 9503 : 8883; form.host = bemfa ? 'bemfa.com' : ''"> 巴法云（关闭后使用通用 MQTT）</label>
+                <form autocomplete="off" @submit.prevent="submit('save')">
+                    <label class="block mb-4">导入本地配置（可选）
+                        <input type="file" accept=".json,application/json" @change="importConfig">
+                    </label>
+                    <label><input v-model="bemfa" type="checkbox" @change="form.port = bemfa ? 9503 : 8883; form.host = bemfa ? 'mqtt.bemfa.com' : ''"> 巴法云（关闭后使用通用 MQTT）</label>
                     <div class="fields">
                         <label>Broker 主机<InputText v-model.trim="form.host" required /></label>
                         <label>TLS 端口<input v-model.number="form.port" class="port" type="number" min="1" max="65535" required></label>
@@ -135,8 +186,8 @@ onUnmounted(() => window.clearInterval(timer))
                         <label>Conf TXT 域名<InputText v-model.trim="form.conf" placeholder="conf.example.org" required /></label>
                         <label>AES-256 密钥<InputText v-model.trim="form.key" type="password" autocomplete="new-password" pattern="[0-9a-fA-F]{64}" placeholder="64 位十六进制" required /></label>
                     </div>
-                    <p class="mb-3 text-sm">保存会覆盖所选设备的整份配置并启用。凭据不回显，仅启停时无需重填。</p>
-                    <Button type="submit" :disabled="busy || !targets.length" label="保存并下发" />
+                    <p class="mb-3 text-sm">全局配置仅同步给已信任设备。密钥不回显，修改配置时请重新填写。TLS 和 DNS 回退始终启用。</p>
+                    <Button type="submit" :disabled="busy" label="保存全局配置" />
                 </form>
             </template>
         </Card>

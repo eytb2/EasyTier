@@ -13,6 +13,7 @@ import MainPage from './components/MainPage.vue'
 import Login from './components/Login.vue'
 import DeviceList from './components/DeviceList.vue'
 import DeviceManagement from './components/DeviceManagement.vue'
+import TwoFactor from './components/TwoFactor.vue'
 import MqttSettings from './components/MqttSettings.vue'
 import Dashboard from './components/Dashboard.vue'
 import DialogService from 'primevue/dialogservice';
@@ -44,6 +45,11 @@ const routes = [
                 alias: 'dashboard',
                 name: 'dashboard',
                 component: Dashboard,
+            },
+            {
+                path: 'security',
+                name: 'security',
+                component: TwoFactor,
             },
             {
                 path: 'mqtt',

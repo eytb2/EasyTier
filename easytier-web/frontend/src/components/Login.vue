@@ -19,6 +19,8 @@ const router = useRouter();
 const toast = useToast();
 
 const username = ref('');
+const otp = ref('');
+const needsOtp = ref(false);
 const password = ref('');
 const registerUsername = ref('');
 const registerPassword = ref('');
@@ -30,7 +32,12 @@ const onSubmit = async () => {
     // Add your login logic here
     saveApiHost(apiHost.value);
     const credential: Credential = { username: username.value, password: password.value, };
-    let ret = await api.value?.login(credential);
+    let ret = await api.value.login(credential, otp.value.trim());
+    otp.value = '';
+    if (ret.needsOtp) {
+        needsOtp.value = true;
+        return;
+    }
     if (ret.success) {
         localStorage.setItem('apiHost', btoa(apiHost.value));
         router.push({
@@ -56,6 +63,7 @@ const onRegister = async () => {
 };
 
 const apiHost = ref<string>(getInitialApiHost())
+watch([username, apiHost], () => { otp.value = ''; needsOtp.value = false })
 const apiHostSuggestions = ref<Array<string>>([])
 const apiHostSearch = async (event: { query: string }) => {
     apiHostSuggestions.value = [];
@@ -131,6 +139,10 @@ onBeforeUnmount(() => {
                     <div class="p-field">
                         <label for="password" class="block text-sm font-medium">{{ t('web.login.password') }}</label>
                         <Password id="password" v-model="password" required toggleMask :feedback="false" />
+                    </div>
+                    <div v-if="needsOtp" class="p-field">
+                        <label for="otp" class="block text-sm font-medium">动态验证码或一次性恢复码</label>
+                        <InputText id="otp" v-model.trim="otp" required autocomplete="one-time-code" class="w-full" autofocus />
                     </div>
                     <div class="flex items-center justify-between">
                         <Button :label="t('web.login.login')" type="submit" class="w-full" />

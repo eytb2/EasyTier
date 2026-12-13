@@ -12,6 +12,7 @@ export interface OidcConfigResponse {
 
 // 定义接口返回的数据结构
 export interface LoginResponse {
+    needsOtp?: boolean;
     success: boolean;
     message: string;
 }
@@ -40,6 +41,8 @@ export interface MqttTarget {
 export interface MqttDevice {
     target: MqttTarget;
     hostname: string | null;
+    verified: boolean;
+    trusted: boolean;
     enabled: boolean;
     applied: boolean;
     subscribed: boolean;
@@ -132,6 +135,16 @@ export class ApiClient {
         return window.isSecureContext && new URL(this.client.defaults.baseURL!).origin === location.origin;
     }
 
+    public async securityRequest(path: string, method = 'GET', data?: object) {
+        if (!this.mqttOriginAllowed()) throw new Error('403');
+        const response = await fetch(this.client.defaults.baseURL + path, {
+            method, headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data), mode: 'same-origin', redirect: 'error', cache: 'no-store',
+        });
+        if (!response.ok) throw new Error(String(response.status));
+        if (response.status !== 204) return response.json();
+    }
+
     public async mqttDevices(): Promise<MqttDevice[]> {
         const response = await fetch(this.client.defaults.baseURL + '/mqtt', { credentials: 'include', cache: 'no-store' });
         if (!response.ok) throw new Error();
@@ -139,12 +152,7 @@ export class ApiClient {
     }
 
     public async mqttUpdate(targets: MqttTarget[], action: string, config?: object) {
-        if (!this.mqttOriginAllowed()) throw new Error();
-        const response = await fetch(this.client.defaults.baseURL + '/mqtt', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ targets, action, config }), mode: 'same-origin', redirect: 'error',
-        });
-        if (!response.ok) throw new Error(String(response.status));
+        await this.securityRequest('/mqtt', 'PUT', { targets, action, config });
     }
 
     // 注册
@@ -163,21 +171,20 @@ export class ApiClient {
     }
 
     // 登录
-    public async login(data: Credential): Promise<LoginResponse> {
+    public async login(data: Credential, otp = ''): Promise<LoginResponse> {
         try {
-            data.password = Md5.hashStr(data.password);
-            const response = await this.client.post<any>('/auth/login', data);
-            console.log("login response:", response);
-            return { success: true, message: 'Login success', };
-        } catch (error) {
-            if (error instanceof AxiosError) {
-                if (error.response?.status === 401) {
-                    return { success: false, message: 'Invalid username or password', };
-                } else {
-                    return { success: false, message: 'Unknown error, status code: ' + error.response?.status, };
-                }
-            }
-            return { success: false, message: 'Unknown error, error: ' + error, };
+            const response = await fetch(this.client.defaults.baseURL + '/auth/login', {
+                method: 'POST', credentials: 'include', cache: 'no-store', redirect: 'error',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username: data.username, password: Md5.hashStr(data.password), otp }),
+            });
+            if (response.ok) return { success: true, message: '' };
+            if (response.status === 428) return { success: false, needsOtp: true, message: '请输入动态验证码或恢复码' };
+            if (response.status === 429) return { success: false, message: '验证码尝试过多，请在 5 分钟后重试' };
+            if (response.status === 403) return { success: false, message: '请通过同源 HTTPS 或 SSH 转发到本机登录，并检查 API 地址' };
+            return { success: false, message: '用户名、密码或验证码无效。如刚扫码绑定，请等下一组验证码。' };
+        } catch {
+            return { success: false, message: '无法连接 Web 中心' };
         }
     }
 
