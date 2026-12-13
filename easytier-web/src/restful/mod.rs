@@ -303,6 +303,10 @@ impl RestfulServer {
             app
         };
 
+        if self.feature_flags.home_web {
+            app = app.layer(axum_mw::from_fn(home_web_access));
+        }
+
         let serve_task = AbortOnDropHandle::new(tokio::spawn(async move {
             let service = app.into_make_service_with_connect_info::<SocketAddr>();
             axum::serve(listener, service).await.unwrap();
@@ -335,6 +339,27 @@ impl RestfulServer {
             ))
         }
     }
+}
+
+// This listener is separate from the Core configuration service. Only local
+// connections (the HTTPS tunnel or SSH) may administer secrets.
+async fn home_web_access(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let client = peer.ip().to_canonical();
+    if !client.is_loopback() {
+        let path = req.uri().path();
+        if !auth::home_address(client)
+            || path == "/api/v1/auth/2fa"
+            || path == "/api/v1/mqtt/default"
+            || (path == "/api/v1/mqtt" && req.method() != axum::http::Method::GET)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(next.run(req).await)
 }
 
 /// Middleware that validates X-Internal-Auth for token-authenticated routes.

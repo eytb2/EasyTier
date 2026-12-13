@@ -46,26 +46,8 @@ pub fn router() -> Router<AppStateInner> {
         .route("/api/v1/auth/register", post(self::post::register))
 }
 
-fn home_address(ip: IpAddr) -> bool {
+pub(super) fn home_address(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if matches!(v4.octets(), [192, 168, 1, _] | [10, 10, 10, _]))
-}
-
-// Only the loopback reverse proxy may supply a client address. It must
-// overwrite X-Forwarded-For with one address, never append to a chain.
-fn login_client(peer: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
-    let peer = peer.to_canonical();
-    if !peer.is_loopback() {
-        return Some(peer);
-    }
-    let forwarded = headers.get_all("x-forwarded-for");
-    let mut values = forwarded.iter();
-    let Some(first) = values.next() else {
-        return Some(peer);
-    };
-    if values.next().is_some() {
-        return None;
-    }
-    first.to_str().ok()?.parse().ok()
 }
 
 // Private HTTP is a login-only exception. Enrollment and MQTT writes
@@ -90,17 +72,13 @@ fn login_origin_allowed(peer: IpAddr, headers: &HeaderMap) -> bool {
     {
         return false;
     }
-    if url.scheme() == "https" {
-        return true;
+    let peer = peer.to_canonical();
+    if peer.is_loopback() {
+        return super::mqtt::allowed_origin(headers);
     }
-    let Some(client) = login_client(peer, headers) else {
-        return false;
-    };
     url.scheme() == "http"
-        && match url.host() {
-            Some(url::Host::Ipv4(ip)) if home_address(ip.into()) => home_address(client),
-            _ => client.is_loopback() && super::mqtt::allowed_origin(headers),
-        }
+        && home_address(peer)
+        && matches!(url.host(), Some(url::Host::Ipv4(ip)) if home_address(ip.into()))
 }
 
 mod put {
@@ -157,10 +135,17 @@ mod post {
 
     pub async fn login(
         mut auth_session: AuthSession,
+        Extension(flags): Extension<Arc<FeatureFlags>>,
         axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
         headers: HeaderMap,
         Json(login): Json<Login>,
     ) -> Result<Json<Void>, HttpHandleError> {
+        if flags.home_web && !login_origin_allowed(peer.ip(), &headers) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(other_error("Login origin not permitted")),
+            ));
+        }
         let user = match auth_session.authenticate(login.credentials).await {
             Ok(Some(user)) => user,
             Ok(None) => {
@@ -183,7 +168,7 @@ mod post {
             .await
             .map_err(|s| (s, Json(other_error("Login unavailable"))))?
         {
-            if !login_origin_allowed(peer.ip(), &headers) {
+            if !flags.home_web && !crate::restful::mqtt::allowed_origin(&headers) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     Json(other_error("Login origin not permitted")),
@@ -319,7 +304,7 @@ mod tests {
             assert!(login_origin_allowed(client.parse().unwrap(), &h));
             assert!(!super::super::mqtt::allowed_origin(&h));
             h.insert("x-forwarded-for", client.parse().unwrap());
-            assert!(login_origin_allowed("127.0.0.1".parse().unwrap(), &h));
+            assert!(!login_origin_allowed("127.0.0.1".parse().unwrap(), &h));
             assert!(!login_origin_allowed("203.0.113.1".parse().unwrap(), &h));
         }
     }
@@ -347,17 +332,13 @@ mod tests {
     }
 
     #[test]
-    fn require_one_client_address_at_loopback_proxy() {
-        let peer = "127.0.0.1".parse().unwrap();
+    fn forwarded_headers_cannot_grant_lan_login() {
         let mut h = request("10.10.10.1:11211", "http://10.10.10.1:11211");
-        assert!(!login_origin_allowed(peer, &h));
-        for value in ["127.0.0.1", "203.0.113.7", "10.10.10.8, 203.0.113.7", "bad"] {
-            h.insert("x-forwarded-for", value.parse().unwrap());
-            assert!(!login_origin_allowed(peer, &h));
-        }
         h.insert("x-forwarded-for", "10.10.10.8".parse().unwrap());
-        h.append("x-forwarded-for", "10.10.10.9".parse().unwrap());
-        assert!(!login_origin_allowed(peer, &h));
+        h.insert("cf-connecting-ip", "192.168.1.77".parse().unwrap());
+        for peer in ["127.0.0.1", "203.0.113.7", "10.10.11.2", "192.168.2.5"] {
+            assert!(!login_origin_allowed(peer.parse().unwrap(), &h));
+        }
     }
 
     #[test]
@@ -365,7 +346,8 @@ mod tests {
         let local = "127.0.0.1".parse().unwrap();
         let remote = "203.0.113.7".parse().unwrap();
         let h = request("example.org", "https://example.org");
-        assert!(login_origin_allowed(remote, &h));
+        assert!(login_origin_allowed(local, &h));
+        assert!(!login_origin_allowed(remote, &h));
         let h = request("localhost:18111", "http://localhost:18111");
         assert!(login_origin_allowed(local, &h));
         assert!(!login_origin_allowed(remote, &h));

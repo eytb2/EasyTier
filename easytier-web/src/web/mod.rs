@@ -40,11 +40,24 @@ async fn handle_api_meta(State(api_host): State<url::Url>) -> impl IntoResponse 
         .unwrap()
 }
 
-pub fn build_router(api_host: Option<url::Url>) -> Router {
+pub fn build_router(api_host: Option<url::Url>, home_web: bool) -> Router {
     let service = ServeEmbed::<Assets>::new();
     let router = Router::new();
 
-    let router = if let Some(api_host) = api_host {
+    let router = if home_web {
+        router.route(
+            "/api_meta.js",
+            routing::get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/javascript"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    "window.apiMeta = {api_host: location.origin, same_origin: true};",
+                )
+            }),
+        )
+    } else if let Some(api_host) = api_host {
         let sub_router = Router::new()
             .route("/api_meta.js", routing::get(handle_api_meta))
             .with_state(api_host);

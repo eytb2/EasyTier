@@ -5,6 +5,7 @@ interface ApiHost {
 
 let apiMeta: {
     api_host: string;
+    same_origin?: boolean;
 } | undefined = (window as any).apiMeta;
 
 // remove trailing slashes from the URL
@@ -59,6 +60,7 @@ const saveApiHost = (host: string) => {
 };
 
 const getInitialApiHost = (): string => {
+    if (apiMeta?.same_origin) return location.origin;
     const hosts = cleanAndLoadApiHosts();
     if (hosts.length > 0) {
         return hosts[0].value;

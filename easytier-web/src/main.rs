@@ -169,6 +169,10 @@ pub struct WebhookOptions {
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct FeatureFlags {
+    /// Serve the home dashboard directly on loopback, 192.168.1.0/24 and 10.10.10.0/24.
+    #[arg(long)]
+    pub home_web: bool,
+
     /// Whether user registration via the web UI is disabled.
     #[arg(long, default_value = "false", help = t!("cli.disable_registration").to_string())]
     pub disable_registration: bool,
@@ -245,6 +249,11 @@ async fn main() {
     setup_panic_handler();
 
     let cli = Cli::parse();
+    #[cfg(feature = "embed")]
+    if cli.feature_flags.home_web && (cli.web_server_port.is_some() || cli.api_host.is_some()) {
+        eprintln!("--home-web uses the API listener. Omit --web-server-port and --api-host.");
+        std::process::exit(1);
+    }
     log::init(&cli, false).unwrap();
 
     // Validate OIDC configuration: check split-deploy specific requirements
@@ -309,7 +318,7 @@ async fn main() {
     let (web_router_restful, web_router_static) = if cli.no_web {
         (None, None)
     } else {
-        let web_router = web::build_router(cli.api_host.clone());
+        let web_router = web::build_router(cli.api_host.clone(), feature_flags.home_web);
         if cli.web_server_port.is_none()
             || (cli.web_server_port == Some(cli.api_server_port)
                 && cli.web_server_addr == cli.api_server_addr)
