@@ -27,6 +27,8 @@ use super::controller::Controller;
 #[derive(Debug, Clone)]
 struct HeartbeatCtx {
     encrypted: bool,
+    binding: Vec<u8>,
+    proof_key: String,
     notifier: Arc<broadcast::Sender<HeartbeatResponse>>,
     successful: Arc<AtomicU32>,
 }
@@ -51,6 +53,8 @@ impl Session {
         let (tx, _rx1) = broadcast::channel(2);
         let heartbeat_ctx = HeartbeatCtx {
             encrypted: false,
+            binding: Vec::new(),
+            proof_key: String::new(),
             notifier: Arc::new(tx),
             successful: Arc::new(AtomicU32::new(0)),
         };
@@ -64,7 +68,9 @@ impl Session {
         }
     }
 
-    pub(super) fn mark_encrypted(&mut self) {
+    pub(super) fn mark_encrypted(&mut self, binding: Vec<u8>, proof_key: String) {
+        self.heartbeat_ctx.binding = binding;
+        self.heartbeat_ctx.proof_key = proof_key;
         self.heartbeat_ctx.encrypted = true;
     }
 
@@ -106,7 +112,14 @@ impl Session {
                     device_os: Some(device_os.clone()),
                     support_config_source: true,
                     #[cfg(feature = "mqtt-map")]
-                    mqtt: crate::mqtt_map::managed::report(ctx.encrypted).await,
+                    mqtt: crate::mqtt_map::managed::report(
+                        ctx.encrypted,
+                        &ctx.binding,
+                        &ctx.proof_key,
+                        &token,
+                        mid,
+                    )
+                    .await,
                     #[cfg(not(feature = "mqtt-map"))]
                     mqtt: None,
 

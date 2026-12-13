@@ -29,6 +29,44 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS mqtt_defaults (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        description TEXT NOT NULL, sealed BLOB NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS mqtt_trust (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        machine TEXT NOT NULL, public_key TEXT NOT NULL,
+        PRIMARY KEY(user_id, machine))",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// Only explicitly trusted machine IDs require the new proof. Old nodes
+// keep their previous connection behavior until the owner enrolls them.
+pub async fn check_identity(
+    db: &Db,
+    user: UserIdInDb,
+    machine: Uuid,
+    report: Option<&MqttReport>,
+) -> anyhow::Result<()> {
+    let pin: Option<String> =
+        sqlx::query_scalar("SELECT public_key FROM mqtt_trust WHERE user_id=? AND machine=?")
+            .bind(user)
+            .bind(machine.to_string())
+            .fetch_optional(&db.inner())
+            .await?;
+    if let Some(pin) = pin {
+        anyhow::ensure!(
+            report.is_some_and(|r| r.verified && r.public_key == pin),
+            "trusted device identity mismatch"
+        );
+    }
     Ok(())
 }
 
@@ -47,8 +85,9 @@ pub async fn deliver(
 ) -> Option<HeartbeatResponse> {
     let pool = db.inner();
     let envelope: Option<String> = sqlx::query_scalar(
-        "SELECT envelope FROM mqtt_profiles WHERE user_id=? AND machine=? AND public_key=? AND enabled=1"
-    ).bind(user).bind(machine.to_string()).bind(&report.public_key)
+        "SELECT envelope FROM mqtt_profiles WHERE user_id=? AND machine=? AND public_key=? AND enabled=1
+         AND (? OR NOT EXISTS (SELECT 1 FROM mqtt_trust t WHERE t.user_id=mqtt_profiles.user_id AND t.machine=mqtt_profiles.machine))"
+    ).bind(user).bind(machine.to_string()).bind(&report.public_key).bind(report.verified)
         .fetch_optional(&pool).await.ok()?;
     let change = match envelope {
         Some(blob) if revision(&blob) != report.revision => Some(blob),
@@ -66,6 +105,30 @@ pub async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trusted_machine_requires_proof_and_matching_key() {
+        let db = Db::memory_db().await;
+        let id = db.auto_create_user("trust-test").await.unwrap().id;
+        let mid = Uuid::new_v4();
+        sqlx::query("INSERT INTO mqtt_trust VALUES (?,?,'key')")
+            .bind(id)
+            .bind(mid.to_string())
+            .execute(&db.inner())
+            .await
+            .unwrap();
+        let mut report = MqttReport {
+            public_key: "key".to_owned(),
+            ..Default::default()
+        };
+        assert!(check_identity(&db, id, mid, Some(&report)).await.is_err());
+        assert!(check_identity(&db, id, mid, None).await.is_err());
+        report.verified = true;
+        assert!(check_identity(&db, id, mid, Some(&report)).await.is_ok());
+        report.public_key = "other".to_owned();
+        assert!(check_identity(&db, id, mid, Some(&report)).await.is_err());
+        assert!(check_identity(&db, id, Uuid::new_v4(), None).await.is_ok());
+    }
 
     #[tokio::test]
     async fn only_the_approved_identity_receives_updates() {

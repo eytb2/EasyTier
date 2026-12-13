@@ -16,6 +16,8 @@ pub(super) struct Target {
 #[derive(Serialize, Default)]
 pub(super) struct Device {
     hostname: Option<String>,
+    verified: bool,
+    trusted: bool,
     enabled: bool,
     description: Option<Value>,
     applied: bool,
@@ -54,6 +56,19 @@ async fn devices(manager: &ClientManager, user: UserIdInDb) -> Result<Devices, S
             },
         );
     }
+    let trusted: Vec<(String, String)> =
+        sqlx::query_as("SELECT machine, public_key FROM mqtt_trust WHERE user_id=?")
+            .bind(user)
+            .fetch_all(&manager.db().inner())
+            .await
+            .map_err(|_| INTERNAL)?;
+    for (mid, public_key) in trusted {
+        let target = Target {
+            machine: mid.parse().map_err(|_| INTERNAL)?,
+            public_key,
+        };
+        map.entry(target).or_default().trusted = true;
+    }
     for url in manager.list_machine_by_user_id(user).await {
         let Some(req) = manager.get_heartbeat_requests(&url).await else {
             continue;
@@ -68,6 +83,7 @@ async fn devices(manager: &ClientManager, user: UserIdInDb) -> Result<Devices, S
         let applied = revisions.get(&target) == Some(&report.revision);
         let device = map.entry(target).or_default();
         device.hostname = Some(req.hostname);
+        device.verified = report.verified;
         device.applied = applied;
         device.subscribed = report.subscribed;
         device.fresh_map = report.fresh_map;
@@ -92,6 +108,7 @@ pub(super) async fn list(
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {
+    Trust,
     Install,
     Enable,
     Disable,
@@ -108,7 +125,7 @@ pub(super) struct Update {
 
 // The dashboard can normally connect cross-origin. Do not permit forwarding
 // MQTT credentials through a different origin or public HTTP page.
-fn allowed_origin(headers: &HeaderMap) -> bool {
+pub(super) fn allowed_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -138,6 +155,24 @@ pub(super) async fn update(
     let mut known = devices(&manager, user).await?;
     let pool = manager.db().inner();
     let mut tx = pool.begin().await.map_err(|_| INTERNAL)?;
+    let template = if matches!(update.action, Action::Trust) {
+        let sealed: Vec<u8> =
+            sqlx::query_scalar("SELECT sealed FROM mqtt_defaults WHERE user_id=?")
+                .bind(user)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| INTERNAL)?
+                .ok_or(StatusCode::CONFLICT)?;
+        let clear = manager
+            .db()
+            .vault
+            .as_ref()
+            .and_then(|v| v.open("mqtt", user, sealed))
+            .ok_or(INTERNAL)?;
+        Some(serde_json::from_slice::<Config>(&clear).map_err(|_| INTERNAL)?)
+    } else {
+        None
+    };
     for target in update.targets {
         // Never resolve by machine ID alone. An offline device can be updated
         // only if this exact public key has previously been approved.
@@ -145,8 +180,27 @@ pub(super) async fn update(
         let machine = target.machine.to_string();
         let key = target.public_key;
         let statement = match update.action {
-            Action::Install => {
-                let cfg = update.config.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+            Action::Install | Action::Trust => {
+                let cfg = if let Some(template) = &template {
+                    if !device.verified || device.trusted {
+                        return Err(StatusCode::CONFLICT);
+                    }
+                    sqlx::query(
+                        "INSERT INTO mqtt_trust(user_id,machine,public_key) VALUES (?,?,?)",
+                    )
+                    .bind(user)
+                    .bind(&machine)
+                    .bind(&key)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| StatusCode::CONFLICT)?;
+                    template
+                } else {
+                    if device.trusted {
+                        return Err(StatusCode::CONFLICT);
+                    }
+                    update.config.as_ref().ok_or(StatusCode::BAD_REQUEST)?
+                };
                 let blob = cfg.seal_for(&key).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
                 sqlx::query("INSERT INTO mqtt_profiles (enabled, description, envelope, user_id, machine, public_key)
                     VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(user_id, machine, public_key)
@@ -160,9 +214,20 @@ pub(super) async fn update(
             Action::Disable => sqlx::query(
                 "UPDATE mqtt_profiles SET enabled=0 WHERE user_id=? AND machine=? AND public_key=?",
             ),
-            Action::Remove => sqlx::query(
-                "DELETE FROM mqtt_profiles WHERE user_id=? AND machine=? AND public_key=?",
-            ),
+            Action::Remove => {
+                sqlx::query(
+                    "DELETE FROM mqtt_trust WHERE user_id=? AND machine=? AND public_key=?",
+                )
+                .bind(user)
+                .bind(&machine)
+                .bind(&key)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| INTERNAL)?;
+                sqlx::query(
+                    "DELETE FROM mqtt_profiles WHERE user_id=? AND machine=? AND public_key=?",
+                )
+            }
         };
         statement
             .bind(user)
@@ -171,6 +236,78 @@ pub(super) async fn update(
             .execute(&mut *tx)
             .await
             .map_err(|_| INTERNAL)?;
+    }
+    tx.commit().await.map_err(|_| INTERNAL)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn defaults(
+    auth: AuthSession,
+    State(manager): AppState,
+) -> Result<Json<Option<Value>>, StatusCode> {
+    let user = auth.user.ok_or(StatusCode::UNAUTHORIZED)?.id();
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT description FROM mqtt_defaults WHERE user_id=?")
+            .bind(user)
+            .fetch_optional(&manager.db().inner())
+            .await
+            .map_err(|_| INTERNAL)?;
+    Ok(Json(
+        row.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|_| INTERNAL)?,
+    ))
+}
+
+pub(super) async fn save_defaults(
+    auth: AuthSession,
+    State(manager): AppState,
+    headers: HeaderMap,
+    Json(config): Json<Config>,
+) -> Result<StatusCode, StatusCode> {
+    let user = auth.user.ok_or(StatusCode::UNAUTHORIZED)?.id();
+    if !allowed_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Validate even when the first device has not connected yet.
+    config
+        .seal_for(&easytier::mqtt_map::managed::proof_key())
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let vault = manager.db().vault.as_ref().ok_or(INTERNAL)?;
+    let sealed = vault
+        .seal(
+            "mqtt",
+            user,
+            &serde_json::to_vec(&config).map_err(|_| INTERNAL)?,
+        )
+        .ok_or(INTERNAL)?;
+    let description = config.description().to_string();
+    let pool = manager.db().inner();
+    let mut tx = pool.begin().await.map_err(|_| INTERNAL)?;
+    sqlx::query(
+        "INSERT INTO mqtt_defaults(user_id,description,sealed) VALUES (?,?,?)
+        ON CONFLICT(user_id) DO UPDATE SET description=excluded.description,sealed=excluded.sealed",
+    )
+    .bind(user)
+    .bind(&description)
+    .bind(sealed)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| INTERNAL)?;
+    let trusted: Vec<(String, String)> =
+        sqlx::query_as("SELECT machine,public_key FROM mqtt_trust WHERE user_id=?")
+            .bind(user)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| INTERNAL)?;
+    for (machine, key) in trusted {
+        let blob = config
+            .seal_for(&key)
+            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        // Disabled devices stay disabled and receive the new version when resumed.
+        sqlx::query("UPDATE mqtt_profiles SET description=?,envelope=? WHERE user_id=? AND machine=? AND public_key=?")
+            .bind(&description).bind(blob).bind(user).bind(machine).bind(key)
+            .execute(&mut *tx).await.map_err(|_| INTERNAL)?;
     }
     tx.commit().await.map_err(|_| INTERNAL)?;
     Ok(StatusCode::NO_CONTENT)

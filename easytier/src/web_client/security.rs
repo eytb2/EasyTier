@@ -201,6 +201,12 @@ fn wrap_secure_tunnel(
 pub async fn upgrade_client_tunnel(
     tunnel: Box<dyn Tunnel>,
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
+    Ok(upgrade_bound_client(tunnel).await?.0)
+}
+
+pub async fn upgrade_bound_client(
+    tunnel: Box<dyn Tunnel>,
+) -> Result<(Box<dyn Tunnel>, Vec<u8>), TunnelError> {
     let web_cipher_algorithm = web_secure_cipher_algorithm()?;
     let info = tunnel.info();
     let (mut stream, mut sink) = tunnel.split();
@@ -243,18 +249,28 @@ pub async fn upgrade_client_tunnel(
         )));
     }
 
-    Ok(wrap_secure_tunnel(
-        info,
-        stream,
-        sink,
-        new_web_secure_session(root_key_buf, web_cipher_algorithm),
-        SecureTunnelRole::Initiator,
+    Ok((
+        wrap_secure_tunnel(
+            info,
+            stream,
+            sink,
+            new_web_secure_session(root_key_buf, web_cipher_algorithm),
+            SecureTunnelRole::Initiator,
+        ),
+        state.get_handshake_hash().to_vec(),
     ))
 }
 
 pub async fn accept_or_upgrade_server_tunnel(
     tunnel: Box<dyn Tunnel>,
 ) -> Result<(Box<dyn Tunnel>, bool), TunnelError> {
+    let (tunnel, binding) = accept_bound_server(tunnel).await?;
+    Ok((tunnel, binding.is_some()))
+}
+
+pub async fn accept_bound_server(
+    tunnel: Box<dyn Tunnel>,
+) -> Result<(Box<dyn Tunnel>, Option<Vec<u8>>), TunnelError> {
     let info = tunnel.info();
     let (stream, sink) = tunnel.split();
     let mut stream = stream;
@@ -267,7 +283,7 @@ pub async fn accept_or_upgrade_server_tunnel(
         Err(_) => {
             return Ok((
                 Box::new(RawSplitTunnel::new(info, stream, sink)) as Box<dyn Tunnel>,
-                false,
+                None,
             ));
         }
     };
@@ -276,7 +292,7 @@ pub async fn accept_or_upgrade_server_tunnel(
         let stream = Box::pin(futures::stream::once(async move { Ok(first_packet) }).chain(stream));
         return Ok((
             Box::new(RawSplitTunnel::new(info, stream, sink)) as Box<dyn Tunnel>,
-            false,
+            None,
         ));
     };
     let web_cipher_algorithm = web_secure_cipher_algorithm()?;
@@ -313,7 +329,7 @@ pub async fn accept_or_upgrade_server_tunnel(
             new_web_secure_session(root_key, web_cipher_algorithm),
             SecureTunnelRole::Responder,
         ),
-        true,
+        Some(state.get_handshake_hash().to_vec()),
     ))
 }
 

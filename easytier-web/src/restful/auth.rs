@@ -25,6 +25,10 @@ pub struct LoginResult {
 
 pub fn router() -> Router<AppStateInner> {
     let r = Router::new()
+        .route(
+            "/api/v1/auth/2fa",
+            get(super::mfa::status).post(super::mfa::change),
+        )
         .route("/api/v1/auth/password", put(self::put::change_password))
         .route(
             "/api/v1/auth/check_login_status",
@@ -83,11 +87,20 @@ mod post {
 
     use super::*;
 
+    #[derive(serde::Deserialize)]
+    pub struct Login {
+        #[serde(flatten)]
+        credentials: Credentials,
+        #[serde(default)]
+        otp: String,
+    }
+
     pub async fn login(
         mut auth_session: AuthSession,
-        Json(creds): Json<Credentials>,
+        headers: axum::http::HeaderMap,
+        Json(login): Json<Login>,
     ) -> Result<Json<Void>, HttpHandleError> {
-        let user = match auth_session.authenticate(creds.clone()).await {
+        let user = match auth_session.authenticate(login.credentials).await {
             Ok(Some(user)) => user,
             Ok(None) => {
                 return Err((
@@ -103,6 +116,28 @@ mod post {
             }
         };
 
+        let db = auth_session.backend.db();
+        let id = user.db_user.id;
+        if crate::restful::mfa::enabled(db, id)
+            .await
+            .map_err(|s| (s, Json(other_error("Login unavailable"))))?
+        {
+            if !crate::restful::mqtt::allowed_origin(&headers) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(other_error("Secure same-origin login required")),
+                ));
+            }
+            if login.otp.is_empty() {
+                return Err((
+                    StatusCode::PRECONDITION_REQUIRED,
+                    Json(other_error("Two-factor code required")),
+                ));
+            }
+            crate::restful::mfa::verify(db, id, login.otp.trim())
+                .await
+                .map_err(|s| (s, Json(other_error("Two-factor verification failed"))))?;
+        }
         if let Err(e) = auth_session.login(&user).await {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,

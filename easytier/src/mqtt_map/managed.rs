@@ -202,7 +202,63 @@ pub(super) fn start(server: &str, machine: Option<&str>) {
     let _ = DEVICE.set(Mutex::new(device));
 }
 
-pub(crate) async fn report(encrypted: bool) -> Option<MqttReport> {
+// A device proves possession of its existing X25519 key. Bind the proof
+// to the Noise transcript so a captured heartbeat cannot register elsewhere.
+static VERIFIER: LazyLock<StaticSecret> =
+    LazyLock::new(|| StaticSecret::random_from_rng(rand::rngs::OsRng));
+
+pub fn proof_key() -> String {
+    URL_SAFE.encode(PublicKey::from(&*VERIFIER).as_bytes())
+}
+
+fn proof(
+    secret: &StaticSecret,
+    peer: &str,
+    binding: &[u8],
+    token: &str,
+    machine: uuid::Uuid,
+    r: &MqttReport,
+) -> Option<(ring::hmac::Key, Vec<u8>)> {
+    if binding.len() != 32 {
+        return None;
+    }
+    let shared = secret.diffie_hellman(&recipient(peer)?);
+    if !shared.was_contributory() {
+        return None;
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, shared.as_bytes());
+    let input = serde_json::to_vec(&(
+        "ET-Web-Device-v1",
+        binding,
+        token,
+        machine,
+        &r.public_key,
+        &r.challenge,
+        &r.revision,
+        r.subscribed,
+        r.fresh_map,
+        r.pinned,
+    ))
+    .ok()?;
+    Some((key, input))
+}
+
+pub fn verified(binding: &[u8], token: &str, machine: uuid::Uuid, r: &MqttReport) -> bool {
+    let Some((key, input)) = proof(&VERIFIER, &r.public_key, binding, token, machine, r) else {
+        return false;
+    };
+    URL_SAFE
+        .decode(&r.device_proof)
+        .is_ok_and(|tag| ring::hmac::verify(&key, &input, &tag).is_ok())
+}
+
+pub(crate) async fn report(
+    encrypted: bool,
+    binding: &[u8],
+    peer: &str,
+    token: &str,
+    machine: uuid::Uuid,
+) -> Option<MqttReport> {
     if !encrypted {
         return None;
     }
@@ -211,14 +267,19 @@ pub(crate) async fn report(encrypted: bool) -> Option<MqttReport> {
         .borrow()
         .as_ref()
         .is_some_and(|r| r.latest.borrow().is_some_and(|s| s.fresh(now())));
-    Some(MqttReport {
+    let mut report = MqttReport {
         public_key: URL_SAFE.encode(PublicKey::from(&device.secret).as_bytes()),
         revision: device.revision.clone(),
         subscribed: SUBSCRIBED.load(Ordering::Relaxed),
         fresh_map,
         challenge: uuid::Uuid::new_v4().to_string(),
         pinned: device.dir.join("web.pub").exists(),
-    })
+        ..Default::default()
+    };
+    if let Some((key, input)) = proof(&device.secret, peer, binding, token, machine, &report) {
+        report.device_proof = URL_SAFE.encode(ring::hmac::sign(&key, &input).as_ref());
+    }
+    Some(report)
 }
 
 // The same Web signer serves multiple tenants. Bind each challenge to
@@ -325,6 +386,29 @@ pub(crate) async fn receive(report: &MqttReport, response: &HeartbeatResponse) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_proof_is_bound_to_the_encrypted_session() {
+        let secret = StaticSecret::from([42; 32]);
+        let mid = uuid::Uuid::new_v4();
+        let mut report = MqttReport {
+            public_key: URL_SAFE.encode(PublicKey::from(&secret).as_bytes()),
+            ..Default::default()
+        };
+        let (key, input) = proof(&secret, &proof_key(), &[1; 32], "account", mid, &report).unwrap();
+        report.device_proof = URL_SAFE.encode(ring::hmac::sign(&key, &input).as_ref());
+        assert!(verified(&[1; 32], "account", mid, &report));
+        assert!(!verified(&[2; 32], "account", mid, &report));
+        assert!(!verified(&[1; 32], "other", mid, &report));
+        assert!(!verified(
+            &[1; 32],
+            "account",
+            uuid::Uuid::new_v4(),
+            &report
+        ));
+        report.public_key = proof_key();
+        assert!(!verified(&[1; 32], "account", mid, &report));
+    }
 
     #[test]
     fn sealed_profile_is_bound_to_device_and_never_exposes_credentials() {

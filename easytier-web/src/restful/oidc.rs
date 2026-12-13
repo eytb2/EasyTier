@@ -672,6 +672,21 @@ mod route {
             }
         };
 
+        // Never let a federated login bypass an enrolled local second factor.
+        // Enrollment itself requires a local password.
+        match crate::restful::mfa::enabled(auth_session.backend.db(), user.db_user.id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(other_error(
+                        "Sign in with your local password and two-factor code.",
+                    )),
+                )
+                    .into_response();
+            }
+            Err(status) => return status.into_response(),
+        }
         if let Err(e) = auth_session.login(&user).await {
             tracing::error!("Failed to login user via OIDC: {:?}", e);
             return (

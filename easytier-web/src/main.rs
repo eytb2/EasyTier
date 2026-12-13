@@ -29,6 +29,7 @@ mod db;
 mod migrator;
 mod mqtt;
 mod restful;
+mod vault;
 mod webhook;
 
 #[cfg(feature = "embed")]

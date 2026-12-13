@@ -109,7 +109,7 @@ impl ClientManager {
         let webhook_config = self.webhook_config.clone();
         self.tasks.spawn(async move {
             while let Ok(tunnel) = listener.accept().await {
-                let (tunnel, secure) = match security::accept_or_upgrade_server_tunnel(tunnel).await {
+                let (tunnel, binding) = match security::accept_bound_server(tunnel).await {
                     Ok(v) => v,
                     Err(error) => {
                         tracing::warn!(%error, "failed to accept secure tunnel, dropping connection");
@@ -122,7 +122,7 @@ impl ClientManager {
                 tracing::info!(
                     "New session from {:?}, secure: {}, location: {:?}",
                     client_url,
-                    secure,
+                    binding.is_some(),
                     location
                 );
                 let mut session = Session::new(
@@ -132,7 +132,7 @@ impl ClientManager {
                     feature_flags.clone(),
                     webhook_config.clone(),
                 );
-                session.data().write().await.encrypted = secure;
+                session.data().write().await.binding = binding;
                 session.serve(tunnel).await;
                 sessions.insert(client_url, Arc::new(session));
             }

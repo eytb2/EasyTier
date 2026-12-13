@@ -24,6 +24,7 @@ pub type UserIdInDb = i32;
 #[derive(Debug, Clone)]
 pub struct Db {
     db_path: String,
+    pub(crate) vault: Option<std::sync::Arc<crate::vault::Vault>>,
     db: SqlitePool,
     orm_db: DatabaseConnection,
 }
@@ -35,7 +36,18 @@ impl Db {
         migrator::Migrator::up(&orm_db, None).await?;
         crate::mqtt::init(&db).await?;
 
+        crate::restful::mfa::init(&db).await?;
+        let vault = match crate::vault::Vault::load(&db).await {
+            Ok(v) => Some(std::sync::Arc::new(v)),
+            Err(_) => {
+                tracing::error!(
+                    "Web key unavailable. Check <database>.web-key and permissions. Encrypted settings are locked."
+                );
+                None
+            }
+        };
         Ok(Self {
+            vault,
             db_path: db_path.to_string(),
             db,
             orm_db,

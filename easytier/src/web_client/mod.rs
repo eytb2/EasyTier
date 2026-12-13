@@ -182,29 +182,30 @@ impl WebClient {
     ) -> Result<session::Session, &'static str> {
         let conn = reconnect::connect(connector).await?;
         let session = session::Session::new(conn, controller.clone());
-        let support_encryption =
+        let feature =
             match tokio::time::timeout(std::time::Duration::from_secs(3), session.get_feature())
                 .await
             {
-                Ok(Ok(feature)) => feature.support_encryption,
+                Ok(Ok(feature)) => feature,
                 Ok(Err(_)) if secure_mode => return Err("feature negotiation failed"),
                 Err(_) if secure_mode => return Err("feature negotiation timed out"),
                 _ => {
                     log::warn!("GetFeature unavailable, falling back to legacy tunnel");
-                    false
+                    Default::default()
                 }
             };
+        let support_encryption = feature.support_encryption;
 
         if support_encryption && security::web_secure_tunnel_supported() {
             // The probe and secure transport form one attempt, even if the second dial fails.
             drop(session);
             let conn = reconnect::connect(connector).await?;
-            let conn = security::upgrade_client_tunnel(conn)
+            let (conn, binding) = security::upgrade_bound_client(conn)
                 .await
                 .map_err(|_| "secure handshake failed")?;
             log::info!("Secure config server session established");
             let mut secure = session::Session::new(conn, controller.clone());
-            secure.mark_encrypted();
+            secure.mark_encrypted(binding, feature.proof_key);
             return Ok(secure);
         }
 

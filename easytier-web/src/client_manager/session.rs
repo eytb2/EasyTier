@@ -80,7 +80,7 @@ pub struct Location {
 
 #[derive(Debug)]
 pub struct SessionData {
-    pub(super) encrypted: bool,
+    pub(super) binding: Option<Vec<u8>>,
     storage: WeakRefStorage,
     feature_flags: Arc<FeatureFlags>,
     webhook_config: SharedWebhookConfig,
@@ -105,7 +105,7 @@ impl SessionData {
         let (tx, _rx1) = broadcast::channel(2);
 
         SessionData {
-            encrypted: false,
+            binding: None,
             storage,
             feature_flags,
             webhook_config,
@@ -385,6 +385,17 @@ impl SessionRpcService {
             (user_id, Vec::new(), String::new(), false, None)
         };
 
+        if let (Some(binding), Some(r)) = (&data.binding, &mut req.mqtt) {
+            if !crate::mqtt::valid(r) {
+                return Err(anyhow::anyhow!("invalid device report").into());
+            }
+            r.verified =
+                easytier::mqtt_map::managed::verified(binding, &req.user_token, machine_id, r);
+            r.device_proof.clear();
+        } else {
+            req.mqtt = None;
+        }
+        crate::mqtt::check_identity(storage.db(), user_id, machine_id, req.mqtt.as_ref()).await?;
         if webhook_validated
             && data.applied_config_revision.as_deref() != Some(webhook_config_revision.as_str())
         {
@@ -403,9 +414,6 @@ impl SessionRpcService {
             && (bound.user_id != user_id || bound.machine_id != machine_id)
         {
             return Err(anyhow::anyhow!("Web session identity changed").into());
-        }
-        if !data.encrypted || req.mqtt.as_ref().is_some_and(|r| !crate::mqtt::valid(r)) {
-            req.mqtt = None;
         }
         if data.req.replace(req.clone()).is_none() {
             assert!(data.storage_token.is_none());
@@ -490,6 +498,7 @@ impl WebServerService for SessionRpcService {
     ) -> rpc_types::error::Result<easytier::proto::web::GetFeatureResponse> {
         Ok(easytier::proto::web::GetFeatureResponse {
             support_encryption: easytier::web_client::security::web_secure_tunnel_supported(),
+            proof_key: easytier::mqtt_map::managed::proof_key(),
         })
     }
 }

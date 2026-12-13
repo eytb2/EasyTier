@@ -32,6 +32,9 @@ message MqttReport {
   bool fresh_map = 4;
   string challenge = 5;
   bool pinned = 6;
+  string device_proof = 7;
+  // Set only by Web after verification, never trusted from a client.
+  bool verified = 8;
 }
 
 message HeartbeatResponse {
@@ -45,6 +48,7 @@ message GetFeatureRequest {}
 
 message GetFeatureResponse {
   bool support_encryption = 1;
+  string proof_key = 2;
 }
 
 service WebServerService {
