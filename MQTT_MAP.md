@@ -63,7 +63,15 @@ code once. Wait for a fresh code after enrollment. Five failed attempts
 in a five-minute window temporarily block verification. Enabling or removing
 2FA invalidates old sessions. A recovery code can replace the second factor
 with the password. Disabling requires a separate unused code and password.
-Enrolled accounts must use local login. OIDC cannot bypass 2FA. Existing
+Enrolled accounts must use local credentials. For sign-in only, the custom
+Web build accepts same-origin HTTP on IPv4 addresses in 192.168.1.0/24 and
+10.10.10.0/24 when the client also belongs to either subnet. A loopback
+reverse proxy must preserve Host and Origin and overwrite X-Forwarded-For
+with one client address. Keep the backend bound to loopback in this setup.
+Use HTTP only on trusted networks. It exposes credentials and session cookies
+to anyone able to observe the connection. Enrollment, disabling 2FA and MQTT
+writes still require same-origin HTTPS or localhost.
+OIDC cannot bypass 2FA. Existing
 internal token APIs are independent of browser login. Core reconnection
 requires no interactive factor.
 

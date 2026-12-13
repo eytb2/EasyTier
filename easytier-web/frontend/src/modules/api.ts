@@ -181,7 +181,7 @@ export class ApiClient {
             if (response.ok) return { success: true, message: '' };
             if (response.status === 428) return { success: false, needsOtp: true, message: '请输入动态验证码或恢复码' };
             if (response.status === 429) return { success: false, message: '验证码尝试过多，请在 5 分钟后重试' };
-            if (response.status === 403) return { success: false, message: '请通过同源 HTTPS 或 SSH 转发到本机登录，并检查 API 地址' };
+            if (response.status === 403) return { success: false, message: '请使用 HTTPS、允许的内网 IP 或本机地址登录，确认 API 地址与页面地址一致' };
             return { success: false, message: '用户名、密码或验证码无效。如刚扫码绑定，请等下一组验证码。' };
         } catch {
             return { success: false, message: '无法连接 Web 中心' };

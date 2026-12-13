@@ -304,7 +304,8 @@ impl RestfulServer {
         };
 
         let serve_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, service).await.unwrap();
         }));
 
         Ok((serve_task, delete_task))
