@@ -305,6 +305,12 @@ impl SessionRpcService {
             return Ok(HeartbeatResponse::default());
         };
 
+        if let Some(token) = &data.storage_token
+            && !storage.owns_session(token, data.session_epoch)
+        {
+            return Err(anyhow::anyhow!("session no longer current").into());
+        }
+
         let machine_id: uuid::Uuid = req.machine_id.map(Into::into).ok_or(anyhow::anyhow!(
             "Machine id is not set correctly, expect uuid but got: {:?}",
             req.machine_id
@@ -401,6 +407,27 @@ impl SessionRpcService {
             req.mqtt = None;
         }
         crate::mqtt::check_identity(storage.db(), user_id, machine_id, req.mqtt.as_ref()).await?;
+        if let Some(bound) = &data.storage_token
+            && (bound.user_id != user_id || bound.machine_id != machine_id)
+        {
+            return Err(anyhow::anyhow!("Web session identity changed").into());
+        }
+        let Ok(report_time) = chrono::DateTime::<chrono::Local>::from_str(&req.report_time) else {
+            tracing::error!("Failed to parse report time: {:?}", req.report_time);
+            return Ok(HeartbeatResponse::default());
+        };
+        let storage_token = StorageToken {
+            token: req.user_token.clone(),
+            client_url: data.client_url.clone(),
+            machine_id,
+            user_id,
+        };
+        let session_epoch = data.session_epoch;
+        let _heartbeat = storage.heartbeat_guard(&storage_token).await;
+        if storage.is_session_superseded(&storage_token, session_epoch) {
+            return Err(anyhow::anyhow!("session superseded during authentication").into());
+        }
+
         if webhook_validated
             && data.applied_config_revision.as_deref() != Some(webhook_config_revision.as_str())
         {
@@ -415,35 +442,20 @@ impl SessionRpcService {
             data.applied_config_revision = Some(webhook_config_revision);
         }
 
-        if let Some(bound) = &data.storage_token
-            && (bound.user_id != user_id || bound.machine_id != machine_id)
-        {
-            return Err(anyhow::anyhow!("Web session identity changed").into());
+        if !storage.update_session_client(storage_token.clone(), report_time.timestamp(), session_epoch) {
+            return Err(anyhow::anyhow!("stale session heartbeat").into());
         }
-        let Ok(report_time) = chrono::DateTime::<chrono::Local>::from_str(&req.report_time) else {
-            tracing::error!("Failed to parse report time: {:?}", req.report_time);
-            return Ok(HeartbeatResponse::default());
-        };
         let is_first_heartbeat = data.req.replace(req.clone()).is_none();
         if is_first_heartbeat {
-            assert!(data.storage_token.is_none());
-            data.storage_token = Some(StorageToken {
-                token: req.user_token.clone(),
-                client_url: data.client_url.clone(),
-                machine_id,
-                user_id,
-            });
+            data.storage_token = Some(storage_token.clone());
             data.binding_version = binding_version;
         }
-
-        let storage_token = data.storage_token.as_ref().unwrap().clone();
-        let session_epoch = data.session_epoch;
-        storage.update_session_client(storage_token.clone(), report_time.timestamp(), session_epoch);
 
         if is_first_heartbeat && data.webhook_config.is_enabled() {
             let webhook = data.webhook_config.clone();
             let mut route_ready = data.route_ready_rx.clone();
             let storage_for_webhook = storage.clone();
+            let storage_token = storage_token.clone();
             let connect_req = crate::webhook::NodeConnectedRequest {
                 machine_id: machine_id.to_string(),
                 token: req.user_token.clone(),
@@ -486,6 +498,9 @@ impl SessionRpcService {
         let _ = data.notifier.send(req);
         drop(data);
         if let Some(report) = report {
+            if !storage.owns_session(&storage_token, session_epoch) {
+                return Ok(HeartbeatResponse::default());
+            }
             // Missing configuration or a transient DB error must never disrupt ET.
             return Ok(
                 crate::mqtt::deliver(storage.db(), user_id, machine_id, &report)
@@ -1566,6 +1581,28 @@ mod tests {
         data.storage_token = Some(token.clone());
         storage.update_session_client(token.clone(), 1, data.session_epoch);
         token
+    }
+
+    #[tokio::test]
+    async fn superseded_heartbeat_is_rejected_before_config_notification() {
+        let storage = Storage::new(crate::db::Db::memory_db().await);
+        let machine = uuid::Uuid::new_v4();
+        let (old, _peer) = ring_session(&storage, 1061, 1).await;
+        let token = bind_session(&storage, &old, 1, machine).await;
+        let (new, _other) = ring_session(&storage, 1062, 2).await;
+        let replacement = bind_session(&storage, &new, 1, machine).await;
+        assert!(storage.remove_session_client(&replacement, 2));
+        let mut events = old.data.read().await.heartbeat_waiter();
+        let service = SessionRpcService { data: old.data.clone() };
+        let err = service.handle_heartbeat(HeartbeatRequest {
+            machine_id: Some(machine.into()),
+            user_token: token.token,
+            report_time: chrono::Local::now().to_rfc3339(),
+            ..Default::default()
+        }).await.unwrap_err();
+        assert!(err.to_string().contains("session no longer current"));
+        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(storage.get_client_url_by_machine_id(1, &machine).is_none());
     }
 
     #[tokio::test]

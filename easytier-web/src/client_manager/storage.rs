@@ -20,20 +20,38 @@ struct ClientInfo {
     session_epoch: u64,
 }
 
+#[derive(Debug, Default)]
+struct SessionFence {
+    latest: u64,
+    heartbeat: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Debug)]
 pub struct StorageInner {
     user_clients_map: DashMap<UserIdInDb, DashMap<uuid::Uuid, ClientInfo>>,
-    latest_session_epochs: DashMap<(UserIdInDb, uuid::Uuid), u64>,
+    session_fences: DashMap<(UserIdInDb, uuid::Uuid), SessionFence>,
     pub db: Db,
 }
 
 impl StorageInner {
+    pub(super) fn owns_session(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
+        self.user_clients_map
+            .get(&stoken.user_id)
+            .and_then(|info_map| {
+                info_map.get(&stoken.machine_id).map(|info| {
+                    info.storage_token.client_url == stoken.client_url
+                        && info.session_epoch == session_epoch
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub(super) fn is_session_superseded(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
         // This epoch is established after authentication and survives disconnects.
         // A newer session need not still be online for an older one to be retired.
-        self.latest_session_epochs
+        self.session_fences
             .get(&(stoken.user_id, stoken.machine_id))
-            .is_some_and(|current| *current > session_epoch)
+            .is_some_and(|current| current.latest > session_epoch)
     }
 }
 
@@ -53,7 +71,7 @@ impl Storage {
     pub fn new(db: Db) -> Self {
         Storage(Arc::new(StorageInner {
             user_clients_map: DashMap::new(),
-            latest_session_epochs: DashMap::new(),
+            session_fences: DashMap::new(),
             db,
         }))
     }
@@ -94,27 +112,48 @@ impl Storage {
         self.update_session_client(stoken, report_time, 0);
     }
 
+    // Serialize authenticated heartbeat effects per identity, never holding a
+    // DashMap shard across an await. Different devices can proceed concurrently.
+    pub(super) async fn heartbeat_guard(
+        &self,
+        token: &StorageToken,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.0.session_fences
+            .entry((token.user_id, token.machine_id))
+            .or_default()
+            .heartbeat.clone();
+        lock.lock_owned().await
+    }
+
     pub(super) fn update_session_client(
         &self,
         stoken: StorageToken,
         report_time: i64,
         session_epoch: u64,
-    ) {
-        if session_epoch > 0 {
-            self.0
-                .latest_session_epochs
-                .entry((stoken.user_id, stoken.machine_id))
-                .and_modify(|e| *e = (*e).max(session_epoch))
-                .or_insert(session_epoch);
+    ) -> bool {
+        // Retain the high-water mark even after the active route is removed.
+        // Keep the fence locked through insertion so a late writer cannot
+        // repopulate an empty map after a newer session disconnects.
+        let mut fence = self.0.session_fences
+            .entry((stoken.user_id, stoken.machine_id))
+            .or_default();
+        if session_epoch < fence.latest {
+            return false;
+        }
+        if session_epoch != 0 && session_epoch == fence.latest
+            && !self.owns_session(&stoken, session_epoch)
+        {
+            return false;
         }
         let inner = self.0.user_clients_map.entry(stoken.user_id).or_default();
-
         let client_info = ClientInfo {
-            storage_token: stoken.clone(),
+            storage_token: stoken,
             report_time,
             session_epoch,
         };
         Self::update_client_info_map(&inner, &client_info);
+        fence.latest = session_epoch;
+        true
     }
 
     pub(super) fn is_session_superseded(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
@@ -122,16 +161,7 @@ impl Storage {
     }
 
     pub(super) fn owns_session(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
-        self.0
-            .user_clients_map
-            .get(&stoken.user_id)
-            .and_then(|info_map| {
-                info_map.get(&stoken.machine_id).map(|info| {
-                    info.storage_token.client_url == stoken.client_url
-                        && info.session_epoch == session_epoch
-                })
-            })
-            .unwrap_or(false)
+        self.0.owns_session(stoken, session_epoch)
     }
 
     pub fn remove_client(&self, stoken: &StorageToken) {
@@ -273,6 +303,26 @@ mod tests {
         assert_eq!(user2_sessions[0].user_id, 2);
 
         assert!(storage.list_user_client_tokens(999).is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_session_cannot_reclaim_a_disconnected_route() {
+        let storage = Storage::new(Db::memory_db().await);
+        let machine = uuid::Uuid::new_v4();
+        let old = make_storage_token(1, machine, "tcp://127.0.0.1:1001");
+        let new = make_storage_token(1, machine, "tcp://127.0.0.1:1002");
+        assert!(storage.update_session_client(old.clone(), 1, 1));
+        assert!(storage.update_session_client(new.clone(), 2, 2));
+        assert!(storage.remove_session_client(&new, 2));
+        assert!(!storage.update_session_client(old.clone(), 999, 1));
+        assert!(!storage.update_session_client(new.clone(), 999, 2));
+        storage.update_client(old.clone(), 999);
+        assert!(storage.get_client_url_by_machine_id(1, &machine).is_none());
+        let other = make_storage_token(2, machine, "tcp://127.0.0.1:1003");
+        assert!(storage.update_session_client(other.clone(), 1, 1));
+        assert!(storage.update_session_client(old.clone(), 1, 3));
+        assert!(storage.owns_session(&old, 3));
+        assert!(storage.owns_session(&other, 1));
     }
 
     #[tokio::test]
