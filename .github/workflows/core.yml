@@ -1,303 +1,94 @@
-name: EasyTier Core
-
+name: EasyTier network fixes and ARM64 verification
 on:
+  workflow_dispatch:
   push:
-    branches: [ "develop", "main", "releases/**", "quiet-v2.6.4" ]
-  pull_request:
-    branches: [ "develop", "main" ]
-    types: [ opened, synchronize, reopened, ready_for_review ]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
+    branches: ["ci/kwrt-relay-1214"]
+permissions:
+  contents: read
 env:
-  CARGO_TERM_COLOR: always
-
-defaults:
-  run:
-    # necessary for windows
-    shell: bash
-
+  SOURCE: 8c5ca5279dfaa2f847d90b54961480b736a019e0
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  TARGET: aarch64-unknown-linux-musl
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
 jobs:
-  pre_job:
-    # continue-on-error: true # Uncomment once integration is finished
-    runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # Map a step output to a job output
-    outputs:
-      # do not skip push on branch starts with releases/
-      should_skip: ${{ steps.skip_check.outputs.should_skip == 'true' && !startsWith(github.ref_name, 'releases/') }}
-    steps:
-      - id: skip_check
-        uses: fkirc/skip-duplicate-actions@v5
-        with:
-          # All of these options are optional, so you can remove them if you are happy with the defaults
-          concurrent_skipping: 'same_content_newer'
-          skip_after_successful_duplicate: 'true'
-          cancel_others: 'true'
-          paths: '["Cargo.toml", "Cargo.lock", "easytier/**", ".github/workflows/core.yml", ".github/actions/**", "easytier-web/**"]'
-  build_web:
-    runs-on: ubuntu-latest
-    needs: pre_job
-    if: needs.pre_job.outputs.should_skip != 'true'
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup Frontend Environment
-        uses: ./.github/actions/prepare-pnpm
-        with:
-          build-filter: './easytier-web/*'
-
-      - name: Archive artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: easytier-web-dashboard
-          path: |
-            easytier-web/frontend/dist/*
-  build:
+  verify:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        include:
-          - TARGET: x86_64-unknown-linux-musl
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-x86_64
-          - TARGET: aarch64-unknown-linux-musl
-            OS: ubuntu-24.04-arm
-            ARTIFACT_NAME: linux-aarch64
-
-          - TARGET: riscv64gc-unknown-linux-musl
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-riscv64
-          - TARGET: loongarch64-unknown-linux-musl
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-loongarch64
-
-          - TARGET: armv7-unknown-linux-musleabihf # raspberry pi 2-3-4, not tested
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-armv7hf
-          - TARGET: armv7-unknown-linux-musleabi # raspberry pi 2-3-4, not tested
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-armv7
-          - TARGET: arm-unknown-linux-musleabihf # raspberry pi 0-1, not tested
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-armhf
-          - TARGET: arm-unknown-linux-musleabi # raspberry pi 0-1, not tested
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-arm
-
-          - TARGET: mips-unknown-linux-musl
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-mips
-          - TARGET: mipsel-unknown-linux-musl
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: linux-mipsel
-
-          - TARGET: x86_64-unknown-freebsd
-            OS: ubuntu-24.04
-            ARTIFACT_NAME: freebsd-13.2-x86_64
-            BSD_VERSION: 13.2
-
-          - TARGET: x86_64-apple-darwin
-            OS: macos-latest
-            ARTIFACT_NAME: macos-x86_64
-          - TARGET: aarch64-apple-darwin
-            OS: macos-latest
-            ARTIFACT_NAME: macos-aarch64
-
-          - TARGET: x86_64-pc-windows-msvc
-            OS: windows-latest
-            ARTIFACT_NAME: windows-x86_64
-          - TARGET: i686-pc-windows-msvc
-            OS: windows-latest
-            ARTIFACT_NAME: windows-i686
-          - TARGET: aarch64-pc-windows-msvc
-            OS: windows-11-arm
-            ARTIFACT_NAME: windows-arm64
-
-    runs-on: ${{ matrix.OS }}
-    env:
-      NAME: easytier
-      TARGET: ${{ matrix.TARGET }}
-      OS: ${{ matrix.OS }}
-      OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
-    needs:
-      - pre_job
-      - build_web
-    if: needs.pre_job.outputs.should_skip != 'true'
+        kind: [test, release]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
-
-      - name: Set current ref as env variable
-        run: |
-          echo "GIT_DESC=$(git log -1 --format=%cd.%h --date=format:%Y-%m-%d_%H:%M:%S)" >> $GITHUB_ENV
-
-      - name: Download web artifact
-        uses: actions/download-artifact@v4
         with:
-          name: easytier-web-dashboard
-          path: easytier-web/frontend/dist/
-
-      - name: Prepare build environment
-        uses: ./.github/actions/prepare-build
+          ref: ${{ env.SOURCE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-build
         with:
-          target: ${{ matrix.TARGET }}
-          gui: true
-          pnpm: true
+          gui: 'false'
+          pnpm: ${{ matrix.kind == 'release' && 'true' || 'false' }}
+          target: ${{ env.TARGET }}
           token: ${{ secrets.GITHUB_TOKEN }}
-
+      - name: Format touched files
+        if: matrix.kind == 'test'
+        run: |
+          rustup component add rustfmt
+          git diff --name-only 8a740a18d286254a34386269461bed1019161578..HEAD -- '*.rs' | xargs -r rustfmt --edition 2024 --config skip_children=true
+          git diff > format.patch
+          git restore .
+      - uses: actions/upload-artifact@v5
+        if: matrix.kind == 'test'
+        with:
+          name: formatting
+          path: format.patch
       - uses: Swatinem/rust-cache@v2
         with:
-          # The prefix cache key, this can be changed to start a new cache manually.
-          # default: "v0-rust"
-          prefix-key: ""
-          shared-key: "core-registry"
-          cache-targets: "false"
-
-      - uses: mlugg/setup-zig@v2
-        if: ${{ contains(matrix.OS, 'ubuntu') }}
-        with:
-          version: 0.16.0
-          use-cache: true
-
-      - uses: taiki-e/install-action@v2
-        if: ${{ contains(matrix.OS, 'ubuntu') }}
-        with:
-          tool: cargo-zigbuild
-
-      - name: Build
-        if: ${{ !contains(matrix.TARGET, 'mips') }}
-        run: |          
-          if [[ "$TARGET" == *windows* ]]; then
-            SUFFIX=.exe
-          else
-            SUFFIX=""
-          fi
-
-          if [[ "$TARGET" =~ (x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|windows|darwin) ]]; then
-            BUILD=build
-          else
-            BUILD=zigbuild
-          fi
-
-          # jemalloc's configure cannot handle zig as CC on arm32
-          # (unsupported -mcpu=generic+v6+...); use mimalloc there.
-          if [[ "$TARGET" =~ ^(riscv64|loongarch64|aarch64|armv[67]|arm-).*$ || "$TARGET" =~ (freebsd|windows) ]]; then
-            FEATURES="mimalloc"
-          else
-            FEATURES="jemalloc"
-          fi
-          
-          cargo $BUILD --release --target $TARGET --package=easytier-web --features=embed
-          mv ./target/$TARGET/release/easytier-web"$SUFFIX" ./target/$TARGET/release/easytier-web-embed"$SUFFIX"
-          
-          cargo $BUILD --release --target $TARGET --features=$FEATURES
-
-      - name: Build (MIPS)
-        if: ${{ contains(matrix.TARGET, 'mips') }}
-        env:
-          RUSTC_BOOTSTRAP: 1
+          shared-key: mqtt-map-${{ matrix.kind }}
+          cache-on-failure: true
+      - name: Verify route ownership, handshake limits, session epochs and retry delays
+        if: matrix.kind == 'test'
         run: |
-          cargo build -r --target $TARGET -Z build-std=std,panic_abort --package=easytier --features=jemalloc
-
-      - name: Compress
-        run: |
-          mkdir -p ./artifacts/objects/
-
-          # windows is the only OS using a different convention for executable file name
-          if [[ $OS =~ ^windows.*$ ]]; then
-              SUFFIX=.exe
-              case $TARGET in
-                  x86_64*)  ARCH_DIR=x86_64 ;;
-                  i686*)    ARCH_DIR=i686 ;;
-                  aarch64*) ARCH_DIR=arm64 ;;
-              esac
-              if [[ -n "$ARCH_DIR" ]]; then
-                  find "easytier/third_party/${ARCH_DIR}" -maxdepth 1 -type f \( -name "*.dll" -o -name "*.sys" \) -exec cp {} ./artifacts/objects/ \;
-              fi
-          fi
-
-          if [[ $GITHUB_REF_TYPE =~ ^tag$ ]]; then
-            TAG=$GITHUB_REF_NAME
-          else
-            TAG=$GITHUB_SHA
-          fi
-          
-          if [[ $OS =~ ^ubuntu.*$ && ! $TARGET =~ (loongarch|freebsd) ]]; then
-            HOST_ARCH=$(uname -m)
-            case $HOST_ARCH in
-              x86_64)  UPX_ARCH="amd64" ;;
-              aarch64) UPX_ARCH="arm64" ;;
-              *)       UPX_ARCH="amd64" ;;
-            esac
-
-            UPX_VERSION=4.2.4
-            UPX_PKG="upx-${UPX_VERSION}-${UPX_ARCH}_linux"
-            curl -L "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/${UPX_PKG}.tar.xz" -s | tar xJvf -
-            cp "${UPX_PKG}/upx" .
-            UPX_BIN=./upx
-          fi
-
-          for BIN in ./target/$TARGET/release/easytier-{core,cli,web,web-embed}"$SUFFIX"; do
-            if [[ -f "$BIN" ]]; then
-              if [[ -n "$UPX_BIN" ]]; then
-                $UPX_BIN --lzma --best "$BIN" || true
-              fi
-
-              mv "$BIN" ./artifacts/objects/
-            fi
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          cargo test --locked -p easytier --lib --features full --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/core.jsonl"
+          core=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="easytier" and .profile.test and .executable!=null) | .executable] | unique | if length == 1 then .[0] else error("expected one Core test binary") end' "$RUNNER_TEMP/core.jsonl")
+          test -x "$core"
+          sudo -n unshare --net -- bash -euc 'ip link set lo up; test -z "$(ip route show default)"; exec "$@"' _ "$core" --test-threads=1 ipv6_route_remove_test remove_only_acknowledged_route_with_matching_metric remove_route_keeps_kernel_connected_route restore_missing_ipv4_restores_only_on_same_ifindex route_match_requires_static_protocol | tee "$RUNNER_TEMP/routes.log"
+          "$core" --test-threads=1 relay_cooldown_drops_new_packets_without_restarting_handshakes relay_cooldown_is_bounded_even_after_counter_saturation | tee "$RUNNER_TEMP/relay.log"
+          cargo test --locked -p easytier-web -- --test-threads=1 handshake_budget_is_shared_and_released_across_listeners late_session_cannot_reclaim_a_disconnected_route superseded_heartbeat_is_rejected_before_config_notification | tee "$RUNNER_TEMP/web.log"
+          for case_name in ipv6_route_remove_test remove_only_acknowledged_route_with_matching_metric remove_route_keeps_kernel_connected_route restore_missing_ipv4_restores_only_on_same_ifindex route_match_requires_static_protocol; do
+            grep -F "::$case_name ... ok" "$RUNNER_TEMP/routes.log" || { echo "Missing passing test $case_name"; exit 1; }
           done
-
-          mv ./artifacts/objects/* ./artifacts/
-          rm -rf ./artifacts/objects/
-
-      - name: Archive artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: easytier-${{ matrix.ARTIFACT_NAME }}
-          path: |
-            ./artifacts/*
-
-  build_magisk:
-    runs-on: ubuntu-latest
-    needs: [ pre_job, build_web, build ]
-    if: needs.pre_job.result == 'success' && needs.pre_job.outputs.should_skip != 'true' && !cancelled()
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v5  # 必须先检出代码才能获取模块配置
-
-      # 下载二进制文件到独立目录
-      - name: Download Linux aarch64 binaries
-        uses: actions/download-artifact@v4
+          for case_name in relay_cooldown_drops_new_packets_without_restarting_handshakes relay_cooldown_is_bounded_even_after_counter_saturation; do
+            grep -F "::$case_name ... ok" "$RUNNER_TEMP/relay.log" || { echo "Missing passing test $case_name"; exit 1; }
+          done
+          for case_name in handshake_budget_is_shared_and_released_across_listeners late_session_cannot_reclaim_a_disconnected_route superseded_heartbeat_is_rejected_before_config_notification; do
+            grep -F "::$case_name ... ok" "$RUNNER_TEMP/web.log" || { echo "Missing passing test $case_name"; exit 1; }
+          done
+      - name: Map, reconnect and relay regression tests
+        if: matrix.kind == 'test'
+        run: |
+          cargo test --locked -p easytier --lib --features full -- --test-threads=2 mqtt_map:: web_client:: common::backoff:: connector::manual::tests::peer_retry_ connector::manual::tests::reconnect_timeout_ peer_session_store_ peer_session_filter_skips_relay_packet_for_next_hop relay_peer_map_ unmeasured_connections peer_without_measured sub_millisecond_lan missing_peer_resync empty_peer_uses_relay peer_conn_handshake_anonymizes same_source_port_to_mapped removing_closing_connection expired_syn_releases translated_port_wrap exhausted_translated_ports concurrent_syns_share half_close_preserves smoltcp_listener_ports_are_unique accept_with_rebind_ static_ipv4_monitor_ route_match_requires_static ingress_traffic_does_not_mask_failed_round_trips listener_rebind_ tunnel_listener_rebind_
+          cargo test --locked -p easytier-web -- --test-threads=2 newer_session_epoch_ list_user_client_tokens_is_scoped non_running_session_is_not_routable manager_shutdown_cancels_accept_error_retries mqtt:: slow_handshakes_do_not_block_other_clients accept_future_is_preserved pruning_ owns_session_fences connected_webhook_observes accept_errors_rebind_listener
+      - name: Compile static Core, CLI and embedded Web
+        if: matrix.kind == 'release'
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          cargo build --release --locked -p easytier -p easytier-web --target "$TARGET" --features easytier/mimalloc,easytier-web/embed --bin easytier-core --bin easytier-cli --bin easytier-web
+          mkdir dist
+          cp "target/$TARGET/release/easytier-web" dist/
+          for bin in easytier-core easytier-cli; do
+            cp "target/$TARGET/release/$bin" dist/
+            "dist/$bin" -V | grep -F "2.6.4-${SOURCE:0:8}"
+          done
+          echo "$SOURCE" > dist/source.txt
+          (cd dist && sha256sum easytier-core easytier-cli easytier-web > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v5
+        if: matrix.kind == 'release'
         with:
           name: easytier-linux-aarch64
-          path: ./downloaded-binaries/  # 独立目录避免冲突
-
-      # 将二进制文件复制到 Magisk 模块目录
-      - name: Prepare binaries
-        run: |
-          mkdir -p ./easytier-contrib/easytier-magisk/
-          cp ./downloaded-binaries/easytier-core ./easytier-contrib/easytier-magisk/
-          cp ./downloaded-binaries/easytier-cli ./easytier-contrib/easytier-magisk/
-          cp ./downloaded-binaries/easytier-web ./easytier-contrib/easytier-magisk/
-
-      # 上传生成的模块
-      - name: Upload Magisk Module
-        uses: actions/upload-artifact@v5
-        with:
-          name: Easytier-Magisk
-          path: |
-            ./easytier-contrib/easytier-magisk
-            !./easytier-contrib/easytier-magisk/build.sh
-            !./easytier-contrib/easytier-magisk/magisk_update.json
-          if-no-files-found: error
-
-  core-result:
-    runs-on: ubuntu-latest
-    needs: [ pre_job, build_web, build, build_magisk ]
-    if: needs.pre_job.result == 'success' && needs.pre_job.outputs.should_skip != 'true' && !cancelled()
-    steps:
-      - name: Mark result as failed
-        if: contains(needs.*.result, 'failure')
-        run: exit 1
+          path: dist/
+          retention-days: 30
