@@ -433,6 +433,50 @@ async fn private_mode_rejects_untrusted_foreign_credential() {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn relay_cooldown_drops_new_packets_without_restarting_handshakes() {
+    let (tx, _rx) = create_packet_recv_chan();
+    let ctx = get_mock_global_ctx();
+    set_secure_mode_cfg(&ctx, true);
+    let store = Arc::new(PeerSessionStore::new());
+    let map = RelayPeerMap::new(
+        Arc::new(PeerMap::new(tx, ctx.clone(), 10)),
+        None,
+        ctx.clone(),
+        10,
+        store.clone(),
+    );
+    let start = tokio::time::Instant::now();
+    assert!(map.handshake_session(20, NextHopPolicy::LeastHop, None).await.is_err());
+    assert!(start.elapsed() >= Duration::from_millis(600));
+    assert_eq!(map.failure_count(20), Some(1));
+    assert!(map.is_backoff_active(20));
+    assert!(!map.is_backoff_active(21));
+    for _ in 0..40 {
+        let mut pkt = ZCPacket::new_with_payload(b"cooldown");
+        pkt.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        map.send_msg(pkt, 20, NextHopPolicy::LeastHop).await.unwrap();
+        assert!(map.ensure_session(20, NextHopPolicy::LeastHop).await.is_err());
+    }
+    assert!(!map.pending_packets.contains_key(&20));
+    assert_eq!(map.failure_count(20), Some(1));
+    tokio::time::advance(Duration::from_millis(1251)).await;
+    assert!(!map.is_backoff_active(20));
+    assert!(map.handshake_session(20, NextHopPolicy::LeastHop, None).await.is_err());
+    assert_eq!(map.failure_count(20), Some(2));
+    tokio::time::advance(Duration::from_millis(1300)).await;
+    assert!(map.is_backoff_active(20));
+
+    let algo = ctx.get_flags().encryption_algorithm.clone();
+    let key = SessionKey::new(ctx.get_network_identity().network_name, 20);
+    store.insert_session(key, Arc::new(PeerSession::new(
+        20, [7u8; 32], 1, 1, algo.clone(), algo, None,
+    )));
+    map.ensure_session(20, NextHopPolicy::LeastHop).await.unwrap();
+    assert_eq!(map.failure_count(20), Some(0));
+    assert!(!map.is_backoff_active(20));
+}
+
 #[tokio::test]
 async fn relay_peer_map_retry_backoff_and_evict() {
     let (s, _r) = create_packet_recv_chan();

@@ -1,10 +1,11 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use dashmap::DashMap;
 use prost::Message;
+use rand::Rng as _;
 use snow::params::NoiseParams;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout};
 
 use crate::peers::foreign_network_client::ForeignNetworkClient;
 use crate::{
@@ -24,6 +25,15 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const HANDSHAKE_RETRY_BASE_MS: u64 = 200;
 const HANDSHAKE_MAX_ATTEMPTS: u32 = 3;
 const MAX_PENDING_PACKETS_PER_PEER: usize = 32;
+
+// One increment per failed round, independent of the short retries within it.
+fn relay_retry_delay(failed_rounds: u32) -> Duration {
+    let shift = failed_rounds.saturating_sub(1).min(6);
+    let base = (1_000_u64 << shift).min(60_000);
+    let low = (base - base / 4).max(1_000);
+    let high = (base + base / 4).min(60_000);
+    Duration::from_millis(rand::thread_rng().gen_range(low..=high))
+}
 
 #[derive(Clone)]
 pub struct RelayPeerState {
@@ -196,7 +206,8 @@ impl RelayPeerMap {
                         .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
                 }
                 Err(_) => {
-                    // Handshake in progress, buffer the packet instead of dropping it
+                    // Only queue during an active handshake. During cooldown, drop
+                    // locally without generating a per-packet error log.
                     self.buffer_pending_packet(dst_peer_id, msg, policy);
                     return Ok(());
                 }
@@ -207,6 +218,11 @@ impl RelayPeerMap {
     }
 
     fn buffer_pending_packet(&self, dst_peer_id: PeerId, pkt: ZCPacket, policy: NextHopPolicy) {
+        // Serialize enqueue with the final failure and its queue cleanup.
+        let state = self.states.entry(dst_peer_id).or_default();
+        if state.next_retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
         let mut entry = self.pending_packets.entry(dst_peer_id).or_default();
         if entry.len() < MAX_PENDING_PACKETS_PER_PEER {
             entry.push((pkt, policy));
@@ -255,11 +271,22 @@ impl RelayPeerMap {
         let network = self.global_ctx.get_network_identity();
         let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
         if let Some(session) = self.peer_session_store.get(&key) {
+            // A direct connection may have established the shared session.
+            if self.failure_count(dst_peer_id).is_some_and(|count| count != 0) {
+                self.register_handshake_success(dst_peer_id);
+            }
             return Ok(session);
         }
 
+        // Check before allocating a task, including on the inbound decrypt path.
+        if self.is_backoff_active(dst_peer_id) {
+            return Err(Error::RouteError(None));
+        }
         let lock = self.get_handshake_lock(dst_peer_id);
         if let Ok(guard) = lock.try_lock_owned() {
+            if self.is_backoff_active(dst_peer_id) {
+                return Err(Error::RouteError(None));
+            }
             let self_clone = self.clone();
             tokio::spawn(async move {
                 self_clone
@@ -282,6 +309,7 @@ impl RelayPeerMap {
         let network = self.global_ctx.get_network_identity();
         let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
         if let Some(session) = self.peer_session_store.get(&key) {
+            self.register_handshake_success(dst_peer_id);
             self.flush_pending_packets(dst_peer_id, session).await;
             return Ok(());
         }
@@ -297,6 +325,12 @@ impl RelayPeerMap {
 
         let mut last_err = None;
         for attempt in 0..HANDSHAKE_MAX_ATTEMPTS {
+            // A simultaneous incoming handshake may have won while we slept.
+            if let Some(session) = self.peer_session_store.get(&key) {
+                self.register_handshake_success(dst_peer_id);
+                self.flush_pending_packets(dst_peer_id, session).await;
+                return Ok(());
+            }
             let ret = self
                 .handshake_session_once(dst_peer_id, policy.clone())
                 .await;
@@ -308,7 +342,6 @@ impl RelayPeerMap {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    self.register_handshake_failure(dst_peer_id, attempt);
                     if attempt + 1 < HANDSHAKE_MAX_ATTEMPTS {
                         let backoff = HANDSHAKE_RETRY_BASE_MS.saturating_mul(1 << attempt);
                         tokio::time::sleep(Duration::from_millis(backoff)).await;
@@ -317,8 +350,13 @@ impl RelayPeerMap {
             }
         }
 
-        // All attempts failed, drop buffered packets
-        self.pending_packets.remove(&dst_peer_id);
+        // Don't overwrite a responder's success with a late initiator failure.
+        if let Some(session) = self.peer_session_store.get(&key) {
+            self.register_handshake_success(dst_peer_id);
+            self.flush_pending_packets(dst_peer_id, session).await;
+            return Ok(());
+        }
+        self.register_handshake_failure(dst_peer_id, &key);
 
         Err(last_err
             .unwrap_or_else(|| Error::RouteError(Some("relay handshake failed".to_string()))))
@@ -455,11 +493,16 @@ impl RelayPeerMap {
         entry.next_retry_at = None;
     }
 
-    fn register_handshake_failure(&self, dst_peer_id: PeerId, attempt: u32) {
+    fn register_handshake_failure(&self, dst_peer_id: PeerId, key: &SessionKey) {
         let mut entry = self.states.entry(dst_peer_id).or_default();
+        if self.peer_session_store.get(key).is_some() {
+            return;
+        }
+        let now = Instant::now();
         entry.failure_count = entry.failure_count.saturating_add(1);
-        let backoff = HANDSHAKE_RETRY_BASE_MS.saturating_mul(1 << attempt);
-        entry.next_retry_at = Some(Instant::now() + Duration::from_millis(backoff));
+        entry.last_active_at = now;
+        entry.next_retry_at = Some(now + relay_retry_delay(entry.failure_count));
+        self.pending_packets.remove(&dst_peer_id);
     }
 
     fn decode_handshake_message<MsgT: Message + Default>(
@@ -716,5 +759,27 @@ impl RelayPeerMap {
         shrink_dashmap(&self.pending_packets, None);
 
         tracing::debug!(?peer_id, "RelayPeerMap removed peer relay state");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn relay_cooldown_is_bounded_even_after_counter_saturation() {
+        for (round, low, high) in [
+            (1, 1000, 1250),
+            (2, 1500, 2500),
+            (3, 3000, 5000),
+            (4, 6000, 10000),
+            (5, 12000, 20000),
+            (6, 24000, 40000),
+            (7, 45000, 60000),
+            (u32::MAX, 45000, 60000),
+        ] {
+            let delay = relay_retry_delay(round).as_millis();
+            assert!((low..=high).contains(&delay));
+        }
     }
 }
