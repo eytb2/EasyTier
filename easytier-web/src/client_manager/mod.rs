@@ -224,6 +224,7 @@ impl ClientManager {
         self.client_sessions
             .get(&c_url)
             .map(|item| item.value().clone())
+            .filter(|session| session.is_running())
     }
 
     pub async fn disconnect_session_by_machine_id(
@@ -696,5 +697,47 @@ mod tests {
 
         state.allow_connected.store(true, Ordering::Release);
         webhook_server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_running_session_is_not_routable_by_machine_id() {
+        let db = Db::memory_db().await;
+        let mgr = ClientManager::new(
+            db.clone(),
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        );
+        let user_id = db.auto_create_user("token").await.unwrap().id;
+        let machine_id = uuid::Uuid::new_v4();
+        let client_url = url::Url::parse("udp://127.0.0.1:22020").unwrap();
+        mgr.storage.update_client(
+            StorageToken {
+                token: "token".to_string(),
+                client_url: client_url.clone(),
+                machine_id,
+                user_id,
+            },
+            1,
+        );
+        let session = Arc::new(Session::new(
+            mgr.storage.weak_ref(),
+            client_url.clone(),
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+            1,
+        ));
+        assert!(!session.is_running());
+        mgr.client_sessions.insert(client_url, session);
+
+        assert!(
+            mgr.get_session_by_machine_id(user_id, &machine_id)
+                .is_none()
+        );
     }
 }

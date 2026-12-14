@@ -1,6 +1,16 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
+
+const WEBHOOK_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(100), Duration::from_millis(500)];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WebhookDeliveryOutcome {
+    Delivered,
+    RetryableFailure,
+    PermanentFailure,
+}
 
 /// Webhook configuration for external integrations.
 #[derive(Debug, Clone)]
@@ -139,22 +149,19 @@ impl WebhookConfig {
         Ok(resp.json().await?)
     }
 
-    /// Notify the webhook receiver that a node has connected.
-    pub async fn notify_node_connected(&self, req: &NodeConnectedRequest) {
+    /// Notify the webhook receiver that a node has connected (single attempt).
+    pub(crate) async fn notify_node_connected_once(
+        &self,
+        req: &NodeConnectedRequest,
+    ) -> WebhookDeliveryOutcome {
         if !self.is_enabled() {
-            return;
+            return WebhookDeliveryOutcome::Delivered;
         }
         let Ok(url) = self.webhook_endpoint("webhook/node-connected") else {
             tracing::warn!("skip node-connected webhook because webhook_url is not configured");
-            return;
+            return WebhookDeliveryOutcome::PermanentFailure;
         };
-        let _ = self
-            .client
-            .post(&url)
-            .header("X-Internal-Auth", self.webhook_auth_secret())
-            .json(req)
-            .send()
-            .await;
+        self.post_once(&url, req, "node-connected").await
     }
 
     /// Notify the webhook receiver that a node has disconnected.
@@ -166,13 +173,51 @@ impl WebhookConfig {
             tracing::warn!("skip node-disconnected webhook because webhook_url is not configured");
             return;
         };
-        let _ = self
+        for attempt in 0..=WEBHOOK_RETRY_DELAYS.len() {
+            match self.post_once(&url, req, "node-disconnected").await {
+                WebhookDeliveryOutcome::Delivered | WebhookDeliveryOutcome::PermanentFailure => {
+                    return;
+                }
+                WebhookDeliveryOutcome::RetryableFailure => {
+                    if let Some(delay) = WEBHOOK_RETRY_DELAYS.get(attempt) {
+                        tokio::time::sleep(*delay).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn post_once<T: Serialize + ?Sized>(
+        &self,
+        url: &str,
+        body: &T,
+        event: &str,
+    ) -> WebhookDeliveryOutcome {
+        match self
             .client
-            .post(&url)
+            .post(url)
             .header("X-Internal-Auth", self.webhook_auth_secret())
-            .json(req)
+            .json(body)
             .send()
-            .await;
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => WebhookDeliveryOutcome::Delivered,
+            Ok(resp) => {
+                let status = resp.status();
+                let retryable =
+                    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                tracing::warn!(%status, event, retryable, "webhook delivery returned non-success status");
+                if retryable {
+                    WebhookDeliveryOutcome::RetryableFailure
+                } else {
+                    WebhookDeliveryOutcome::PermanentFailure
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, event, "webhook delivery request failed");
+                WebhookDeliveryOutcome::RetryableFailure
+            }
+        }
     }
 
     fn webhook_auth_secret(&self) -> &str {
@@ -184,3 +229,83 @@ impl WebhookConfig {
 }
 
 pub type SharedWebhookConfig = Arc<WebhookConfig>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, extract::State, http::StatusCode, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn webhook_retries_server_error_and_stops_on_client_error() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/webhook/node-disconnected",
+                post({
+                    let attempts = attempts.clone();
+                    move |State(_): State<()>| {
+                        let attempts = attempts.clone();
+                        async move {
+                            let n = attempts.fetch_add(1, Ordering::AcqRel);
+                            if n < 2 {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            } else {
+                                StatusCode::OK
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/webhook/node-connected",
+                post({
+                    let attempts = attempts.clone();
+                    move |State(_): State<()>| {
+                        let attempts = attempts.clone();
+                        async move {
+                            attempts.fetch_add(1, Ordering::AcqRel);
+                            StatusCode::BAD_REQUEST
+                        }
+                    }
+                }),
+            )
+            .with_state(());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = WebhookConfig::new(Some(format!("http://{addr}")), None, None, None, None);
+        cfg.notify_node_disconnected(&NodeDisconnectedRequest {
+            machine_id: "m1".to_string(),
+            token: "t1".to_string(),
+            user_id: Some(1),
+            web_instance_id: None,
+            binding_version: None,
+        })
+        .await;
+        assert_eq!(attempts.load(Ordering::Acquire), 3);
+
+        attempts.store(0, Ordering::Release);
+        let outcome = cfg
+            .notify_node_connected_once(&NodeConnectedRequest {
+                machine_id: "m1".to_string(),
+                token: "t1".to_string(),
+                user_id: Some(1),
+                hostname: "h".to_string(),
+                version: "2.6.4".to_string(),
+                os_type: None,
+                os_version: None,
+                os_distribution: None,
+                web_instance_id: None,
+                binding_version: None,
+            })
+            .await;
+        assert_eq!(outcome, WebhookDeliveryOutcome::PermanentFailure);
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+        server.abort();
+    }
+}

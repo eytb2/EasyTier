@@ -121,6 +121,19 @@ impl Storage {
         self.0.is_session_superseded(stoken, session_epoch)
     }
 
+    pub(super) fn owns_session(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
+        self.0
+            .user_clients_map
+            .get(&stoken.user_id)
+            .and_then(|info_map| {
+                info_map.get(&stoken.machine_id).map(|info| {
+                    info.storage_token.client_url == stoken.client_url
+                        && info.session_epoch == session_epoch
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn remove_client(&self, stoken: &StorageToken) {
         self.remove_session_client(stoken, 0);
     }

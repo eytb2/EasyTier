@@ -437,11 +437,13 @@ impl SessionRpcService {
         }
 
         let storage_token = data.storage_token.as_ref().unwrap().clone();
-        storage.update_session_client(storage_token, report_time.timestamp(), data.session_epoch);
+        let session_epoch = data.session_epoch;
+        storage.update_session_client(storage_token.clone(), report_time.timestamp(), session_epoch);
 
         if is_first_heartbeat && data.webhook_config.is_enabled() {
             let webhook = data.webhook_config.clone();
             let mut route_ready = data.route_ready_rx.clone();
+            let storage_for_webhook = storage.clone();
             let connect_req = crate::webhook::NodeConnectedRequest {
                 machine_id: machine_id.to_string(),
                 token: req.user_token.clone(),
@@ -455,8 +457,25 @@ impl SessionRpcService {
                 binding_version,
             };
             tokio::spawn(async move {
+                const CONNECTED_RETRY_DELAYS: [std::time::Duration; 2] = [
+                    std::time::Duration::from_millis(100),
+                    std::time::Duration::from_millis(500),
+                ];
                 let _ = route_ready.wait_for(|ready| *ready).await;
-                webhook.notify_node_connected(&connect_req).await;
+                for attempt in 0..=CONNECTED_RETRY_DELAYS.len() {
+                    if !storage_for_webhook.owns_session(&storage_token, session_epoch) {
+                        return;
+                    }
+                    match webhook.notify_node_connected_once(&connect_req).await {
+                        crate::webhook::WebhookDeliveryOutcome::Delivered
+                        | crate::webhook::WebhookDeliveryOutcome::PermanentFailure => return,
+                        crate::webhook::WebhookDeliveryOutcome::RetryableFailure => {
+                            if let Some(delay) = CONNECTED_RETRY_DELAYS.get(attempt) {
+                                tokio::time::sleep(*delay).await;
+                            }
+                        }
+                    }
+                }
             });
         }
 
@@ -576,6 +595,7 @@ impl Session {
                     data.heartbeat_waiter(),
                     data.storage.clone(),
                     self.scoped_rpc_client(),
+                    Arc::downgrade(&self.data),
                 ),
             )));
     }
@@ -704,6 +724,7 @@ impl Session {
         mut heartbeat_waiter: broadcast::Receiver<HeartbeatRequest>,
         storage: WeakRefStorage,
         rpc_client: SessionRpcClient,
+        session_data: std::sync::Weak<RwLock<SessionData>>,
     ) {
         let mut cleaned_webhook_source_instances = false;
         let mut last_desired_webhook_inst_ids: Option<HashSet<String>> = None;
@@ -733,6 +754,25 @@ impl Session {
                 tracing::error!("Failed to get storage");
                 return;
             };
+            let Some(session_data_arc) = session_data.upgrade() else {
+                return;
+            };
+            let (session_token, session_epoch) = {
+                let guard = session_data_arc.read().await;
+                (guard.storage_token.clone(), guard.session_epoch)
+            };
+            let Some(session_token) = session_token else {
+                continue;
+            };
+            if !storage.owns_session(&session_token, session_epoch) {
+                tracing::info!(
+                    user_id = session_token.user_id,
+                    machine_id = %session_token.machine_id,
+                    session_epoch,
+                    "skip config reconciliation because session no longer owns route"
+                );
+                continue;
+            }
 
             let user_id = match storage
                 .db
@@ -741,12 +781,12 @@ impl Session {
             {
                 Ok(Some(user_id)) => user_id,
                 Ok(None) => {
-                    tracing::info!("User not found by token: {:?}", req.user_token);
-                    return;
+                    tracing::info!("User not found for machine {:?}", machine_id);
+                    continue;
                 }
                 Err(e) => {
-                    tracing::error!("Failed to get user id by token, error: {:?}", e);
-                    return;
+                    tracing::warn!("Failed to get user id by token, error: {:?}", e);
+                    continue;
                 }
             };
 
@@ -757,8 +797,8 @@ impl Session {
             {
                 Ok(configs) => configs,
                 Err(e) => {
-                    tracing::error!("Failed to list network configs, error: {:?}", e);
-                    return;
+                    tracing::warn!("Failed to list network configs, error: {:?}", e);
+                    continue;
                 }
             };
 
@@ -810,11 +850,11 @@ impl Session {
                             {
                                 Ok(configs) => configs,
                                 Err(e) => {
-                                    tracing::error!(
+                                    tracing::warn!(
                                         "Failed to reload network configs after source sync, error: {:?}",
                                         e
                                     );
-                                    return;
+                                    continue;
                                 }
                             };
                         }
@@ -852,11 +892,11 @@ impl Session {
                     {
                         Ok(configs) => configs,
                         Err(e) => {
-                            tracing::error!(
+                            tracing::warn!(
                                 "Failed to reload network configs after legacy source repair, error: {:?}",
                                 e
                             );
-                            return;
+                            continue;
                         }
                     };
                 }
@@ -895,8 +935,8 @@ impl Session {
                         .map(|cfg| cfg.network_instance_id.clone())
                         .collect::<HashSet<_>>(),
                     Err(e) => {
-                        tracing::error!("Failed to list all network configs, error: {:?}", e);
-                        return;
+                        tracing::warn!("Failed to list all network configs, error: {:?}", e);
+                        continue;
                     }
                 };
 
@@ -921,6 +961,9 @@ impl Session {
                     .collect::<Vec<_>>();
 
                 if !should_delete_ids.is_empty() {
+                    if !storage.owns_session(&session_token, session_epoch) {
+                        continue;
+                    }
                     let ret = rpc_client
                         .delete_network_instance(
                             BaseController::default(),
@@ -931,9 +974,9 @@ impl Session {
                         .await;
                     tracing::info!(
                         ?user_id,
-                        "Clean stale webhook-source network instances on start: {:?}, user_token: {:?}",
-                        ret,
-                        req.user_token
+                        ?machine_id,
+                        "Clean stale webhook-source network instances on start: {:?}",
+                        ret
                     );
                     has_failed |= ret.is_err();
                 }
@@ -958,6 +1001,9 @@ impl Session {
                     );
                     continue;
                 };
+                if !storage.owns_session(&session_token, session_epoch) {
+                    break;
+                }
                 let ret = rpc_client
                     .run_network_instance(
                         BaseController::default(),
@@ -973,9 +1019,9 @@ impl Session {
                     .await;
                 tracing::info!(
                     ?user_id,
-                    "Run network instance: {:?}, user_token: {:?}",
-                    ret,
-                    req.user_token
+                    ?machine_id,
+                    "Run network instance: {:?}",
+                    ret
                 );
 
                 has_failed |= ret.is_err();
@@ -1595,5 +1641,30 @@ mod tests {
         .await
         .unwrap();
         newest.stop().await;
+    }
+
+    #[tokio::test]
+    async fn owns_session_fences_stale_sessions_from_taking_over() {
+        let storage = Storage::new(crate::db::Db::memory_db().await);
+        let machine_id = uuid::Uuid::new_v4();
+        let old_token = StorageToken {
+            token: "user1".to_string(),
+            client_url: "tcp://127.0.0.1:1001".parse().unwrap(),
+            machine_id,
+            user_id: 1,
+        };
+        let new_token = StorageToken {
+            token: "user1".to_string(),
+            client_url: "tcp://127.0.0.1:1002".parse().unwrap(),
+            machine_id,
+            user_id: 1,
+        };
+
+        storage.update_session_client(old_token.clone(), 10, 1);
+        assert!(storage.owns_session(&old_token, 1));
+
+        storage.update_session_client(new_token.clone(), 10, 2);
+        assert!(!storage.owns_session(&old_token, 1));
+        assert!(storage.owns_session(&new_token, 2));
     }
 }
