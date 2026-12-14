@@ -991,7 +991,18 @@ impl Session {
         self.rpc_mgr.is_running()
     }
 
+    pub(super) async fn is_superseded(&self) -> bool {
+        let data = self.data.read().await;
+        data.storage_token.as_ref().is_some_and(|token| {
+            Storage::try_from(data.storage.clone())
+                .is_ok_and(|storage| storage.is_session_superseded(token, data.session_epoch))
+        })
+    }
+
     pub async fn stop(&self) {
+        if let Some(task) = &self.run_network_on_start_task {
+            task.abort();
+        }
         self.rpc_mgr.stop().await;
     }
 
@@ -1469,5 +1480,120 @@ mod tests {
             PersistedConfigSource::User.auto_run_rpc_source(),
             Some(RpcConfigSource::User)
         );
+    }
+
+    async fn ring_session(
+        storage: &Storage,
+        port: u16,
+        session_epoch: u64,
+    ) -> (Arc<Session>, Box<dyn Tunnel>) {
+        let (server_tunnel, client_tunnel) = easytier::tunnel::ring::create_ring_tunnel_pair();
+        let mut session = Session::new(
+            storage.weak_ref(),
+            format!("tcp://127.0.0.1:{port}").parse().unwrap(),
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+            session_epoch,
+        );
+        session.serve(server_tunnel).await;
+        let session = Arc::new(session);
+        session.mark_route_ready();
+        (session, client_tunnel)
+    }
+
+    async fn bind_session(
+        storage: &Storage,
+        session: &Session,
+        user_id: i32,
+        machine_id: uuid::Uuid,
+    ) -> StorageToken {
+        let mut data = session.data.write().await;
+        let token = StorageToken {
+            token: format!("token-{user_id}"),
+            client_url: data.client_url.clone(),
+            machine_id,
+            user_id,
+        };
+        data.storage_token = Some(token.clone());
+        storage.update_session_client(token.clone(), 1, data.session_epoch);
+        token
+    }
+
+    #[tokio::test]
+    async fn pruning_retires_superseded_live_session_and_remembers_disconnected_takeovers() {
+        let storage = Storage::new(crate::db::Db::memory_db().await);
+        let machine_id = uuid::Uuid::new_v4();
+        let (old, _old_peer) = ring_session(&storage, 1001, 1).await;
+        let (other_user, _user_peer) = ring_session(&storage, 1002, 2).await;
+        let (other_machine, _machine_peer) = ring_session(&storage, 1003, 3).await;
+        let (newest, _new_peer) = ring_session(&storage, 1004, 4).await;
+        bind_session(&storage, &old, 1, machine_id).await;
+        bind_session(&storage, &other_user, 2, machine_id).await;
+        bind_session(&storage, &other_machine, 1, uuid::Uuid::new_v4()).await;
+        let newest_token = bind_session(&storage, &newest, 1, machine_id).await;
+        let sessions = dashmap::DashMap::new();
+        for session in [&old, &other_user, &other_machine, &newest] {
+            sessions.insert(
+                session.data.read().await.client_url.clone(),
+                session.clone(),
+            );
+        }
+        newest.stop().await;
+        assert!(storage.remove_session_client(&newest_token, 4));
+        assert!(
+            storage
+                .get_client_url_by_machine_id(1, &machine_id)
+                .is_none()
+        );
+        super::super::ClientManager::prune_sessions(&sessions).await;
+        assert_eq!(sessions.len(), 2);
+        assert!(!old.is_running());
+        assert!(other_user.is_running());
+        assert!(other_machine.is_running());
+        other_user.stop().await;
+        other_machine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pruning_keeps_same_url_replacement_and_cancels_retained_session_workers() {
+        let storage = Storage::new(crate::db::Db::memory_db().await);
+        let machine_id = uuid::Uuid::new_v4();
+        let (old, _old_peer) = ring_session(&storage, 1001, 1).await;
+        let (newest, _new_peer) = ring_session(&storage, 1001, 2).await;
+        let token = bind_session(&storage, &old, 1, machine_id).await;
+        bind_session(&storage, &newest, 1, machine_id).await;
+        let sessions = dashmap::DashMap::new();
+        sessions.insert(token.client_url.clone(), old.clone());
+        assert!(!old.run_network_on_start_task.as_ref().unwrap().is_finished());
+
+        // Poll cleanup until its snapshot is blocked on this session's state lock.
+        let state = old.data.write().await;
+        let pruning = super::super::ClientManager::prune_sessions(&sessions);
+        tokio::pin!(pruning);
+        tokio::select! {
+            biased;
+            _ = &mut pruning => panic!("cleanup should wait for the session state lock"),
+            _ = tokio::task::yield_now() => {}
+        }
+        sessions.insert(token.client_url.clone(), newest.clone());
+        drop(state);
+        pruning.await;
+        assert!(Arc::ptr_eq(
+            sessions.get(&token.client_url).unwrap().value(),
+            &newest
+        ));
+        assert!(newest.is_running());
+        assert!(!old.is_running());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !old.run_network_on_start_task.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        newest.stop().await;
     }
 }

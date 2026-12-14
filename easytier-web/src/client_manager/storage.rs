@@ -23,7 +23,18 @@ struct ClientInfo {
 #[derive(Debug)]
 pub struct StorageInner {
     user_clients_map: DashMap<UserIdInDb, DashMap<uuid::Uuid, ClientInfo>>,
+    latest_session_epochs: DashMap<(UserIdInDb, uuid::Uuid), u64>,
     pub db: Db,
+}
+
+impl StorageInner {
+    pub(super) fn is_session_superseded(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
+        // This epoch is established after authentication and survives disconnects.
+        // A newer session need not still be online for an older one to be retired.
+        self.latest_session_epochs
+            .get(&(stoken.user_id, stoken.machine_id))
+            .is_some_and(|current| *current > session_epoch)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +53,7 @@ impl Storage {
     pub fn new(db: Db) -> Self {
         Storage(Arc::new(StorageInner {
             user_clients_map: DashMap::new(),
+            latest_session_epochs: DashMap::new(),
             db,
         }))
     }
@@ -88,6 +100,13 @@ impl Storage {
         report_time: i64,
         session_epoch: u64,
     ) {
+        if session_epoch > 0 {
+            self.0
+                .latest_session_epochs
+                .entry((stoken.user_id, stoken.machine_id))
+                .and_modify(|e| *e = (*e).max(session_epoch))
+                .or_insert(session_epoch);
+        }
         let inner = self.0.user_clients_map.entry(stoken.user_id).or_default();
 
         let client_info = ClientInfo {
@@ -96,6 +115,10 @@ impl Storage {
             session_epoch,
         };
         Self::update_client_info_map(&inner, &client_info);
+    }
+
+    pub(super) fn is_session_superseded(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
+        self.0.is_session_superseded(stoken, session_epoch)
     }
 
     pub fn remove_client(&self, stoken: &StorageToken) {
