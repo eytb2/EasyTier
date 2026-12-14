@@ -28,7 +28,9 @@ impl TcpTunnelListener {
     }
 
     async fn do_accept(&self) -> Result<Box<dyn Tunnel>, std::io::Error> {
-        let listener = self.listener.as_ref().unwrap();
+        let listener = self.listener.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "tcp listener not listening")
+        })?;
         let (stream, _) = listener.accept().await?;
 
         if let Err(e) = stream.set_nodelay(true) {
@@ -72,6 +74,13 @@ impl TunnelListener for TcpTunnelListener {
     }
 
     async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
+        if self.listener.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "tcp listener not listening",
+            )
+            .into());
+        }
         loop {
             match self.do_accept().await {
                 Ok(ret) => return Ok(ret),
@@ -341,5 +350,23 @@ mod tests {
         listener.listen().await.unwrap();
         let port = listener.local_url().port().unwrap();
         assert!(port > 0);
+    }
+
+    #[tokio::test]
+    async fn tcp_tunnel_listener_rebind_retains_assigned_port() {
+        let mut listener = TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let assigned_port = listener.local_url().port().unwrap();
+        assert!(assigned_port > 0);
+
+        listener.listen().await.unwrap();
+        assert_eq!(listener.local_url().port(), Some(assigned_port));
+
+        let mut connector = TcpTunnelConnector::new(
+            format!("tcp://127.0.0.1:{assigned_port}").parse().unwrap(),
+        );
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let _client = connector.connect().await.unwrap();
+        let _server = accept_task.await.unwrap();
     }
 }

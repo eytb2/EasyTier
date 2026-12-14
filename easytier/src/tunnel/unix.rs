@@ -73,6 +73,13 @@ impl TunnelListener for UnixSocketTunnelListener {
     }
 
     async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
+        if self.listener.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "unix listener not listening",
+            )
+            .into());
+        }
         loop {
             match self.do_accept().await {
                 Ok(ret) => return Ok(ret),

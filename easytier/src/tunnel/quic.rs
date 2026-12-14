@@ -479,16 +479,24 @@ impl QuicTunnelListener {
         }
     }
 
-    async fn do_accept(&self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
-        // accept a single connection
-        let conn = self
+    async fn do_accept_conn(&self) -> Result<quinn::Incoming, super::TunnelError> {
+        let endpoint = self
             .endpoint
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| super::TunnelError::Shutdown)?;
+        endpoint
             .accept()
             .await
-            .ok_or_else(|| anyhow::anyhow!("accept failed, no incoming"))?;
-        let conn = conn.await.with_context(|| "accept connection failed")?;
+            .ok_or_else(|| super::TunnelError::Shutdown)
+    }
+
+    async fn accept_incoming(
+        &self,
+        incoming: quinn::Incoming,
+    ) -> Result<Box<dyn Tunnel>, super::TunnelError> {
+        let conn = incoming
+            .await
+            .with_context(|| "accept connection failed")?;
         let remote_addr = conn.remote_address();
         let (w, r) = conn.accept_bi().await.with_context(|| "accept_bi failed")?;
 
@@ -528,6 +536,9 @@ impl Drop for QuicTunnelListener {
 #[async_trait::async_trait]
 impl TunnelListener for QuicTunnelListener {
     async fn listen(&mut self) -> Result<(), TunnelError> {
+        if let Some(endpoint) = self.endpoint.take() {
+            QuicEndpointManager::load(&self.global_ctx).remove_endpoint(&endpoint);
+        }
         let addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
         let endpoint = QuicEndpointManager::server(&self.global_ctx, addr)?;
         self.addr
@@ -540,10 +551,11 @@ impl TunnelListener for QuicTunnelListener {
 
     async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
         loop {
-            match self.do_accept().await {
+            let incoming = self.do_accept_conn().await?;
+            match self.accept_incoming(incoming).await {
                 Ok(ret) => return Ok(ret),
                 Err(e) => {
-                    tracing::warn!(?e, "accept fail");
+                    tracing::warn!(?e, "accept incoming quic conn fail");
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             }
@@ -790,5 +802,31 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn quic_listener_rebind_removes_old_endpoint_and_retains_port() {
+        RUNTIME.block_on(async move {
+            let ctx = global_ctx();
+            let mut listener =
+                QuicTunnelListener::new("quic://127.0.0.1:0".parse().unwrap(), ctx.clone());
+            listener.listen().await.unwrap();
+            let first_addr = listener.endpoint.as_ref().unwrap().local_addr().unwrap();
+            assert!(first_addr.port() > 0);
+            assert!(QuicEndpointManager::load(&ctx).contains_local_addr(first_addr));
+
+            // Close the endpoint externally and verify accept() surfaces the failure.
+            listener.endpoint.as_ref().unwrap().close(0u32.into(), b"closed");
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+
+            listener.listen().await.unwrap();
+            let second_addr = listener.endpoint.as_ref().unwrap().local_addr().unwrap();
+            assert_eq!(second_addr, first_addr);
+        });
     }
 }

@@ -182,13 +182,14 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
         peer_manager: Weak<H>,
         global_ctx: ArcGlobalCtx,
     ) {
-        let mut err_count = 0;
         loop {
             let mut l = (creator)();
-            let _g = global_ctx.net_ns.guard();
-            match l.listen().await {
+            let listen_result = {
+                let _g = global_ctx.net_ns.guard();
+                l.listen().await
+            };
+            match listen_result {
                 Ok(_) => {
-                    err_count = 0;
                     global_ctx.add_running_listener(l.local_url());
                     global_ctx.issue_event(GlobalCtxEvent::ListenerAdded(l.local_url()));
                 }
@@ -198,10 +199,7 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                         l.local_url(),
                         format!("error: {:?}, retry listen later...", e),
                     ));
-                    err_count += 1;
-                    if err_count > 5 {
-                        return;
-                    }
+                    drop(l);
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     continue;
                 }
@@ -210,12 +208,12 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                 let ret = match l.accept().await {
                     Ok(ret) => ret,
                     Err(e) => {
+                        global_ctx.remove_running_listener(&l.local_url());
                         global_ctx.issue_event(GlobalCtxEvent::ListenerAcceptFailed(
                             l.local_url(),
                             format!("error: {:?}, retry listen later...", e),
                         ));
                         tracing::error!(?e, ?l, "listener accept error");
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         break;
                     }
                 };
@@ -252,6 +250,8 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                     }
                 });
             }
+            drop(l);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
 
@@ -398,5 +398,92 @@ mod tests {
 
         assert!(counter.load(Ordering::Relaxed) >= 2);
         assert!(drop_counter.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_listener_recovers_after_more_than_five_bind_failures_and_withdraws_failed_url() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        struct RecoveryListener {
+            url: url::Url,
+            listen_calls: Arc<AtomicI32>,
+            fail_accept: Arc<AtomicBool>,
+            accept_entered: Arc<Notify>,
+            release_accept: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl TunnelListener for RecoveryListener {
+            async fn listen(&mut self) -> Result<(), TunnelError> {
+                let call = self.listen_calls.fetch_add(1, Ordering::SeqCst);
+                if (1..=7).contains(&call) {
+                    return Err(TunnelError::InternalError("bind failed".to_owned()));
+                }
+                Ok(())
+            }
+
+            async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+                if self.fail_accept.swap(false, Ordering::SeqCst) {
+                    return Err(TunnelError::InternalError("accept failed".to_owned()));
+                }
+                self.accept_entered.notify_waiters();
+                self.release_accept.notified().await;
+                Err(TunnelError::Shutdown)
+            }
+
+            fn local_url(&self) -> url::Url {
+                self.url.clone()
+            }
+        }
+
+        let global_ctx = get_mock_global_ctx();
+        let handler = Arc::new(MockListenerHandler {});
+        let mut listener_mgr = ListenerManager::new(global_ctx.clone(), handler);
+        let url: url::Url = "tcp://127.0.0.1:22021".parse().unwrap();
+        let listen_calls = Arc::new(AtomicI32::new(0));
+        let fail_accept = Arc::new(AtomicBool::new(true));
+        let accept_entered = Arc::new(Notify::new());
+        let release_accept = Arc::new(Notify::new());
+
+        let url_clone = url.clone();
+        let listen_calls_clone = listen_calls.clone();
+        let fail_accept_clone = fail_accept.clone();
+        let accept_entered_clone = accept_entered.clone();
+        let release_accept_clone = release_accept.clone();
+
+        listener_mgr
+            .add_listener(
+                move || {
+                    Box::new(RecoveryListener {
+                        url: url_clone.clone(),
+                        listen_calls: listen_calls_clone.clone(),
+                        fail_accept: fail_accept_clone.clone(),
+                        accept_entered: accept_entered_clone.clone(),
+                        release_accept: release_accept_clone.clone(),
+                    })
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        listener_mgr.run().await.unwrap();
+
+        tokio::task::yield_now().await;
+        // Initial listen succeeded, then accept failed immediately and withdrew the URL.
+        assert!(!global_ctx.get_running_listeners().contains(&url));
+
+        // Advance time through 7 consecutive bind failures (calls 1..=7) plus recovery (call 8).
+        for _ in 0..9 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), accept_entered.notified())
+            .await
+            .expect("listener did not recover after >5 bind failures");
+        assert!(global_ctx.get_running_listeners().contains(&url));
+
+        release_accept.notify_waiters();
     }
 }

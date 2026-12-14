@@ -176,10 +176,14 @@ impl TunnelListener for WsTunnelListener {
 
     async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
         loop {
-            let listener = self.listener.as_ref().unwrap();
+            let listener = self.listener.as_ref().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "ws listener not listening")
+            })?;
             // only fail on tcp accept error
             let (stream, _) = listener.accept().await?;
-            stream.set_nodelay(true).unwrap();
+            if let Err(e) = stream.set_nodelay(true) {
+                tracing::warn!(?e, "set_nodelay fail in ws accept");
+            }
             match timeout(Duration::from_secs(3), self.try_accept(stream)).await {
                 Ok(Ok(tunnel)) => return Ok(tunnel),
                 e => {
@@ -438,5 +442,22 @@ pub mod tests {
         assert!(response.contains("101 Switching Protocols"));
 
         let _tunnel = server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_tunnel_listener_rebind_retains_assigned_port() {
+        let mut listener = WsTunnelListener::new("ws://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let assigned_port = listener.local_url().port().unwrap();
+        assert!(assigned_port > 0);
+
+        listener.listen().await.unwrap();
+        assert_eq!(listener.local_url().port(), Some(assigned_port));
+
+        let mut connector =
+            WsTunnelConnector::new(format!("ws://127.0.0.1:{assigned_port}").parse().unwrap());
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let _client = connector.connect().await.unwrap();
+        let _server = accept_task.await.unwrap();
     }
 }

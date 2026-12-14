@@ -232,7 +232,8 @@ impl WireGuardImpl {
         let peer_mgr = self.peer_mgr.clone();
         let wg_peer_ip_table = self.wg_peer_ip_table.clone();
         self.tasks.lock().unwrap().spawn(async move {
-            while let Ok(t) = l.accept().await {
+            loop {
+                let t = crate::tunnel::accept_with_rebind(&mut l).await;
                 let Some(tasks) = tasks.upgrade() else {
                     break;
                 };

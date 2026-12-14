@@ -109,8 +109,48 @@ impl WgConfig {
 }
 
 #[derive(Clone)]
+struct WgUdpSlot {
+    socket: Arc<tokio::sync::RwLock<Option<Arc<UdpSocket>>>>,
+}
+
+impl WgUdpSlot {
+    fn new(socket: Arc<UdpSocket>) -> Self {
+        Self {
+            socket: Arc::new(tokio::sync::RwLock::new(Some(socket))),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            socket: Arc::new(tokio::sync::RwLock::new(None)),
+        }
+    }
+
+    async fn replace(&self, socket: Option<Arc<UdpSocket>>) {
+        *self.socket.write().await = socket;
+    }
+
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        let socket = self.socket.read().await.clone().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "wireguard socket rebinding",
+            )
+        })?;
+        socket.send_to(buf, addr).await
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.socket
+            .try_read()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|s| s.local_addr().ok()))
+    }
+}
+
+#[derive(Clone)]
 struct WgPeerData {
-    udp: Arc<UdpSocket>, // only for send
+    udp: WgUdpSlot, // only for send
     endpoint: SocketAddr,
     tunn: Arc<Mutex<Tunn>>,
     wg_type: WgType,
@@ -337,7 +377,7 @@ impl WgPeerData {
 
 struct WgPeer {
     tunn: Option<Mutex<Tunn>>,
-    udp: Arc<UdpSocket>, // only for send
+    udp: WgUdpSlot, // only for send
     config: WgConfig,
     endpoint: SocketAddr,
 
@@ -350,7 +390,7 @@ struct WgPeer {
 }
 
 impl WgPeer {
-    fn new(udp: Arc<UdpSocket>, config: WgConfig, endpoint: SocketAddr) -> Self {
+    fn new(udp: WgUdpSlot, config: WgConfig, endpoint: SocketAddr) -> Self {
         WgPeer {
             tunn: Some(Mutex::new(Tunn::new(
                 config.my_secret_key.clone(),
@@ -443,10 +483,6 @@ impl WgPeer {
 
         handshake_init.into()
     }
-
-    fn udp_socket(&self) -> Arc<UdpSocket> {
-        self.udp.clone()
-    }
 }
 
 type ConnSender = tokio::sync::mpsc::UnboundedSender<Box<dyn Tunnel>>;
@@ -456,9 +492,10 @@ pub struct WgTunnelListener {
     addr: url::Url,
     config: WgConfig,
 
-    udp: Option<Arc<UdpSocket>>,
+    udp: WgUdpSlot,
     conn_recv: ConnReceiver,
-    conn_send: Option<ConnSender>,
+    conn_send: ConnSender,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 
     wg_peer_map: Arc<DashMap<SocketAddr, Arc<WgPeer>>>,
 
@@ -472,9 +509,10 @@ impl WgTunnelListener {
             addr,
             config,
 
-            udp: None,
+            udp: WgUdpSlot::empty(),
             conn_recv,
-            conn_send: Some(conn_send),
+            conn_send,
+            shutdown_rx: None,
 
             wg_peer_map: Arc::new(DashMap::new()),
 
@@ -482,15 +520,13 @@ impl WgTunnelListener {
         }
     }
 
-    fn get_udp_socket(&self) -> Arc<UdpSocket> {
-        self.udp.as_ref().unwrap().clone()
-    }
-
     async fn handle_udp_incoming(
         socket: Arc<UdpSocket>,
+        udp_slot: WgUdpSlot,
         config: WgConfig,
         conn_sender: ConnSender,
         peer_map: Arc<DashMap<SocketAddr, Arc<WgPeer>>>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
     ) {
         let mut tasks = JoinSet::new();
 
@@ -507,9 +543,14 @@ impl WgTunnelListener {
 
         let mut buf = vec![0u8; MAX_PACKET];
         loop {
-            let Ok((n, addr)) = socket.recv_from(&mut buf).await else {
-                tracing::error!("Failed to receive from UDP socket");
-                break;
+            let (n, addr) = match socket.recv_from(&mut buf).await {
+                Ok(ret) => ret,
+                Err(error) => {
+                    tracing::error!(?error, "Failed to receive from UDP socket");
+                    udp_slot.replace(None).await;
+                    let _ = shutdown_tx.send(true);
+                    break;
+                }
             };
 
             let data = &buf[..n];
@@ -517,7 +558,7 @@ impl WgTunnelListener {
 
             if !peer_map.contains_key(&addr) {
                 tracing::info!("New peer: {}", addr);
-                let mut wg = WgPeer::new(socket.clone(), config.clone(), addr);
+                let mut wg = WgPeer::new(udp_slot.clone(), config.clone(), addr);
                 let (stream, sink) = wg.start_and_get_tunnel().split();
                 let tunnel = Box::new(TunnelWrapper::new(
                     stream,
@@ -554,35 +595,54 @@ impl WgTunnelListener {
 #[async_trait]
 impl TunnelListener for WgTunnelListener {
     async fn listen(&mut self) -> Result<(), TunnelError> {
+        self.tasks = JoinSet::new();
+        self.udp.replace(None).await;
+
         let addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
         let tunnel_url: TunnelUrl = self.addr.clone().into();
-        self.udp = Some(Arc::new(
+        let socket = Arc::new(
             bind()
                 .addr(addr)
                 .only_v6(true)
                 .maybe_dev(tunnel_url.bind_dev())
                 .call()?,
-        ));
+        );
         self.addr
-            .set_port(Some(self.udp.as_ref().unwrap().local_addr()?.port()))
+            .set_port(Some(socket.local_addr()?.port()))
             .unwrap();
+        self.udp.replace(Some(socket.clone())).await;
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.shutdown_rx = Some(shutdown_rx);
 
         self.tasks.spawn(Self::handle_udp_incoming(
-            self.get_udp_socket(),
+            socket,
+            self.udp.clone(),
             self.config.clone(),
-            self.conn_send.take().unwrap(),
+            self.conn_send.clone(),
             self.wg_peer_map.clone(),
+            shutdown_tx,
         ));
 
         Ok(())
     }
 
     async fn accept(&mut self) -> Result<Box<dyn Tunnel>, super::TunnelError> {
-        if let Some(tunnel) = self.conn_recv.recv().await {
-            tracing::info!(?tunnel, "Accepted tunnel");
-            return Ok(tunnel);
+        let Some(shutdown_rx) = self.shutdown_rx.as_mut() else {
+            return Err(TunnelError::Shutdown);
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|closed| *closed) => Err(TunnelError::Shutdown),
+            tunnel = self.conn_recv.recv() => {
+                if let Some(tunnel) = tunnel {
+                    tracing::info!(?tunnel, "Accepted tunnel");
+                    Ok(tunnel)
+                } else {
+                    Err(TunnelError::Shutdown)
+                }
+            }
         }
-        Err(TunnelError::Shutdown)
     }
 
     fn local_url(&self) -> url::Url {
@@ -635,8 +695,8 @@ impl WgTunnelConnector {
             .with_context(|| "Failed to get local addr")?
             .to_string();
 
-        let mut wg_peer = WgPeer::new(Arc::new(udp), config.clone(), addr);
-        let udp = wg_peer.udp_socket();
+        let udp = Arc::new(udp);
+        let mut wg_peer = WgPeer::new(WgUdpSlot::new(udp.clone()), config.clone(), addr);
 
         // do handshake here so we will return after receive first packet
         let handshake = wg_peer.create_handshake_init().await;
@@ -919,5 +979,79 @@ pub mod tests {
         listener.listen().await.unwrap();
         let port = listener.local_url().port().unwrap();
         assert!(port > 0);
+    }
+
+    #[tokio::test]
+    async fn wg_listener_rebind_releases_old_socket_and_retains_port() {
+        let (server_cfg, client_cfg) = create_wg_config();
+        let mut listener = WgTunnelListener::new("wg://127.0.0.1:0".parse().unwrap(), server_cfg);
+        listener.listen().await.unwrap();
+        let assigned_port = listener.local_url().port().unwrap();
+        assert!(assigned_port > 0);
+        let old_socket = {
+            let guard = listener.udp.socket.read().await;
+            Arc::downgrade(guard.as_ref().unwrap())
+        };
+
+        listener.listen().await.unwrap();
+        assert_eq!(listener.local_url().port(), Some(assigned_port));
+        crate::tunnel::common::tests::wait_for_condition(
+            || async { old_socket.upgrade().is_none() },
+            Duration::from_secs(1),
+        )
+        .await;
+
+        let mut connector = WgTunnelConnector::new(
+            format!("wg://127.0.0.1:{assigned_port}").parse().unwrap(),
+            client_cfg,
+        );
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let client = connector.connect().await.unwrap();
+        let server = accept_task.await.unwrap();
+
+        let (mut server_stream, _) = server.split();
+        let (_, mut client_sink) = client.split();
+        client_sink
+            .send(ZCPacket::new_with_payload(b"wg-rebind"))
+            .await
+            .unwrap();
+        let received = server_stream.next().await.unwrap().unwrap();
+        assert_eq!(received.payload(), b"wg-rebind");
+    }
+
+    #[tokio::test]
+    async fn wg_udp_slot_rebind_swaps_socket_in_place() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let initial = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = initial.local_addr().unwrap();
+        let old_weak = Arc::downgrade(&initial);
+        let slot = WgUdpSlot::new(initial);
+        let endpoint = slot.clone();
+
+        slot.replace(None).await;
+        assert!(old_weak.upgrade().is_none());
+        assert_eq!(
+            endpoint
+                .send_to(b"during-rebind", client.local_addr().unwrap())
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let rebound = Arc::new(UdpSocket::bind(local).await.unwrap());
+        slot.replace(Some(rebound)).await;
+        endpoint
+            .send_to(b"after-rebind", client.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 32];
+        let (len, src) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], b"after-rebind");
+        assert_eq!(src, local);
     }
 }

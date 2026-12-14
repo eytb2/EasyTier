@@ -124,22 +124,21 @@ impl ClientManager {
         self.listeners_cnt.fetch_add(1, Ordering::Relaxed);
         let sessions = self.client_sessions.clone();
         let storage = self.storage.weak_ref();
-        let listeners_cnt = self.listeners_cnt.clone();
         let next_session_epoch = self.next_session_epoch.clone();
         let geoip_db = self.geoip_db.clone();
         let feature_flags = self.feature_flags.clone();
         let webhook_config = self.webhook_config.clone();
         self.tasks.spawn(async move {
             let mut handshakes = JoinSet::new();
-            'accept: loop {
+            loop {
                 // Some listeners include a WebSocket upgrade in accept(). Keep
                 // that future alive while processing completed handshakes.
-                let accepting = listener.accept();
+                let accepting = easytier::tunnel::accept_with_rebind(&mut listener);
                 tokio::pin!(accepting);
                 loop {
                     let result = tokio::select! {
                         accepted = &mut accepting, if handshakes.len() < MAX_PENDING_HANDSHAKES => {
-                            let Ok(tunnel) = accepted else { break 'accept };
+                            let tunnel = accepted;
                             handshakes.spawn(security::accept_bound_server(tunnel));
                             break;
                         }
@@ -182,7 +181,6 @@ impl ClientManager {
                     session.mark_route_ready();
                 }
             }
-            listeners_cnt.fetch_sub(1, Ordering::Relaxed);
         });
 
         Ok(local_url)
@@ -739,5 +737,160 @@ mod tests {
             mgr.get_session_by_machine_id(user_id, &machine_id)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn accept_errors_rebind_listener_with_fixed_delay() {
+        use easytier::{
+            tunnel::{
+                Tunnel, TunnelConnector as _, TunnelError, TunnelListener,
+                tcp::{TcpTunnelConnector, TcpTunnelListener},
+            },
+            web_client::security,
+        };
+
+        struct FailingListener {
+            inner: TcpTunnelListener,
+            attempts: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+            errors_remaining: usize,
+            error_kind: std::io::ErrorKind,
+        }
+
+        #[async_trait::async_trait]
+        impl TunnelListener for FailingListener {
+            async fn listen(&mut self) -> Result<(), TunnelError> {
+                self.inner.listen().await
+            }
+
+            async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+                self.attempts
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                if self.errors_remaining > 0 {
+                    self.errors_remaining -= 1;
+                    return Err(std::io::Error::from(self.error_kind).into());
+                }
+                self.inner.accept().await
+            }
+
+            fn local_url(&self) -> url::Url {
+                self.inner.local_url()
+            }
+        }
+
+        for error_kind in [std::io::ErrorKind::OutOfMemory, std::io::ErrorKind::Other] {
+            let mut mgr = ClientManager::new(
+                Db::memory_db().await,
+                None,
+                Arc::new(FeatureFlags::default()),
+                Arc::new(crate::webhook::WebhookConfig::new(
+                    None, None, None, None, None,
+                )),
+            );
+            let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let url = mgr
+                .add_listener(FailingListener {
+                    inner: TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap()),
+                    attempts: attempts.clone(),
+                    errors_remaining: 2,
+                    error_kind,
+                })
+                .await
+                .unwrap();
+            wait_for_condition(
+                || async { attempts.lock().unwrap().len() >= 3 },
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(mgr.is_running());
+
+            let client = TcpTunnelConnector::new(url).connect().await.unwrap();
+            let _client = tokio::time::timeout(
+                Duration::from_secs(1),
+                security::upgrade_client_tunnel(client),
+            )
+            .await
+            .expect("listener did not recover after accept errors")
+            .unwrap();
+            wait_for_condition(
+                || async { mgr.client_sessions.len() == 1 },
+                Duration::from_secs(2),
+            )
+            .await;
+            {
+                let attempts = attempts.lock().unwrap();
+                assert!(attempts.len() >= 3);
+                for pair in attempts[..3].windows(2) {
+                    assert!(pair[1] - pair[0] >= Duration::from_millis(100));
+                }
+            }
+            assert!(mgr.is_running());
+            drop(mgr);
+            wait_for_condition(
+                || async { Arc::strong_count(&attempts) == 1 },
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_shutdown_cancels_accept_error_retries() {
+        use easytier::tunnel::{
+            Tunnel, TunnelError, TunnelListener, tcp::TcpTunnelListener,
+        };
+
+        struct FailingListener {
+            inner: TcpTunnelListener,
+            attempts: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl TunnelListener for FailingListener {
+            async fn listen(&mut self) -> Result<(), TunnelError> {
+                self.inner.listen().await
+            }
+
+            async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+                self.attempts
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                Err(std::io::Error::from(std::io::ErrorKind::Other).into())
+            }
+
+            fn local_url(&self) -> url::Url {
+                self.inner.local_url()
+            }
+        }
+
+        let mut mgr = ClientManager::new(
+            Db::memory_db().await,
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        );
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _url = mgr
+            .add_listener(FailingListener {
+                inner: TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap()),
+                attempts: attempts.clone(),
+            })
+            .await
+            .unwrap();
+        wait_for_condition(
+            || async { !attempts.lock().unwrap().is_empty() },
+            Duration::from_secs(2),
+        )
+        .await;
+        drop(mgr);
+        wait_for_condition(
+            || async { Arc::strong_count(&attempts) == 1 },
+            Duration::from_secs(2),
+        )
+        .await;
     }
 }

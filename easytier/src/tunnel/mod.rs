@@ -134,6 +134,44 @@ pub trait TunnelListener: Send {
     }
 }
 
+/// Accept connections from a listener whose binding can be replaced in place after
+/// runtime accept failures. The caller is expected to run initial `listen()` first so
+/// startup bind errors propagate normally.
+pub async fn accept_with_rebind<L: TunnelListener + ?Sized>(listener: &mut L) -> Box<dyn Tunnel> {
+    loop {
+        match listener.accept().await {
+            Ok(tunnel) => return tunnel,
+            Err(error) => {
+                tracing::warn!(
+                    url = %listener.local_url(),
+                    ?error,
+                    "listener accept failed; rebinding"
+                );
+            }
+        }
+        let mut retry_count: u32 = 0;
+        loop {
+            let delay = if retry_count < 20 {
+                std::time::Duration::from_millis(100)
+            } else {
+                std::time::Duration::from_secs(1)
+            };
+            tokio::time::sleep(delay).await;
+            retry_count = retry_count.saturating_add(1);
+            match listener.listen().await {
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(
+                        url = %listener.local_url(),
+                        ?error,
+                        "listener bind failed; retrying"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 #[auto_impl::auto_impl(Box, &mut)]
 pub trait TunnelConnector: Send {
@@ -418,5 +456,105 @@ mod tests {
         let url: url::Url = "udp://[2001:db8::1]:11010".parse().unwrap();
 
         assert!(matches_scheme!(&url, TunnelScheme::Ip(IpScheme::Udp)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_with_rebind_recovers_after_repeated_bind_failures() {
+        use std::collections::VecDeque;
+
+        struct MockListener {
+            accepts: VecDeque<Result<(), super::TunnelError>>,
+            binds: VecDeque<Result<(), super::TunnelError>>,
+        }
+
+        #[async_trait::async_trait]
+        impl super::TunnelListener for MockListener {
+            async fn listen(&mut self) -> Result<(), super::TunnelError> {
+                self.binds.pop_front().unwrap_or(Ok(()))
+            }
+
+            async fn accept(&mut self) -> Result<Box<dyn super::Tunnel>, super::TunnelError> {
+                match self.accepts.pop_front().expect("unexpected accept call") {
+                    Ok(()) => {
+                        let (tunnel, _peer) = super::ring::create_ring_tunnel_pair();
+                        Ok(tunnel)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
+            fn local_url(&self) -> url::Url {
+                "tcp://127.0.0.1:22020".parse().unwrap()
+            }
+        }
+
+        let mut listener = MockListener {
+            accepts: VecDeque::from([
+                Err(super::TunnelError::InternalError("accept failed".to_owned())),
+                Ok(()),
+            ]),
+            binds: (0..10)
+                .map(|_| Err(super::TunnelError::InternalError("bind failed".to_owned())))
+                .collect(),
+        };
+
+        let start = tokio::time::Instant::now();
+        let _tunnel = super::accept_with_rebind(&mut listener).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(1100));
+        assert!(listener.accepts.is_empty());
+        assert!(listener.binds.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_with_rebind_wait_is_cancelled_with_its_owner() {
+        use std::collections::VecDeque;
+
+        struct MockListener {
+            accepts: VecDeque<Result<(), super::TunnelError>>,
+            binds: VecDeque<Result<(), super::TunnelError>>,
+        }
+
+        #[async_trait::async_trait]
+        impl super::TunnelListener for MockListener {
+            async fn listen(&mut self) -> Result<(), super::TunnelError> {
+                self.binds.pop_front().unwrap_or(Ok(()))
+            }
+
+            async fn accept(&mut self) -> Result<Box<dyn super::Tunnel>, super::TunnelError> {
+                match self.accepts.pop_front().expect("unexpected accept call") {
+                    Ok(()) => {
+                        let (tunnel, _peer) = super::ring::create_ring_tunnel_pair();
+                        Ok(tunnel)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
+            fn local_url(&self) -> url::Url {
+                "tcp://127.0.0.1:22020".parse().unwrap()
+            }
+        }
+
+        let mut listener = MockListener {
+            accepts: VecDeque::from([
+                Err(super::TunnelError::InternalError("accept failed".to_owned())),
+                Ok(()),
+            ]),
+            binds: VecDeque::from([
+                Err(super::TunnelError::InternalError("addr in use".to_owned())),
+                Ok(()),
+            ]),
+        };
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                super::accept_with_rebind(&mut listener),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(listener.binds.len(), 1);
+        assert_eq!(listener.accepts.len(), 1);
     }
 }

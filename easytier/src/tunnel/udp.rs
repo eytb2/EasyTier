@@ -544,7 +544,7 @@ impl UdpTunnelListenerData {
         }
     }
 
-    async fn do_forward_task(self) {
+    async fn do_forward_task(self, shutdown_tx: tokio::sync::watch::Sender<bool>) {
         let socket = self.socket.as_ref().unwrap().clone();
         let mut buf = BytesMut::new();
         loop {
@@ -552,6 +552,7 @@ impl UdpTunnelListenerData {
                 Ok((zc_packet, addr)) => self.do_forward_one_packet_to_conn(zc_packet, addr).await,
                 Err(e) => {
                     tracing::error!(?e, "udp recv packet error");
+                    let _ = shutdown_tx.send(true);
                     break;
                 }
             }
@@ -562,11 +563,13 @@ impl UdpTunnelListenerData {
 pub struct UdpTunnelListener {
     addr: url::Url,
     socket: Option<Arc<UdpSocket>>,
+    listened: bool,
 
     conn_recv: Receiver<Box<dyn Tunnel>>,
     data: UdpTunnelListenerData,
     forward_tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
     close_event_recv: Option<UdpCloseEventReceiver>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl UdpTunnelListener {
@@ -576,10 +579,12 @@ impl UdpTunnelListener {
         Self {
             addr: addr.clone(),
             socket: None,
+            listened: false,
             conn_recv,
             data: UdpTunnelListenerData::new(addr, conn_send, close_event_send),
             forward_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
             close_event_recv: Some(close_event_recv),
+            shutdown_rx: None,
         }
     }
 
@@ -597,6 +602,14 @@ impl UdpTunnelListener {
 #[async_trait]
 impl TunnelListener for UdpTunnelListener {
     async fn listen(&mut self) -> Result<(), TunnelError> {
+        // Release any previous binding and background tasks before rebinding.
+        if self.listened {
+            self.forward_tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
+            self.data.sock_map.clear();
+            self.socket = None;
+            self.data.socket = None;
+        }
+
         if self.socket.is_none() {
             let addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
             let tunnel_url: TunnelUrl = self.addr.clone().into();
@@ -613,11 +626,21 @@ impl TunnelListener for UdpTunnelListener {
         self.addr
             .set_port(Some(self.socket.as_ref().unwrap().local_addr()?.port()))
             .unwrap();
+        self.data.local_url = self.addr.clone();
+
+        if self.close_event_recv.is_none() {
+            let (close_event_send, close_event_recv) = tokio::sync::mpsc::unbounded_channel();
+            self.data.close_event_sender = close_event_send;
+            self.close_event_recv = Some(close_event_recv);
+        }
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.shutdown_rx = Some(shutdown_rx);
 
         self.forward_tasks
             .lock()
             .unwrap()
-            .spawn(self.data.clone().do_forward_task());
+            .spawn(self.data.clone().do_forward_task(shutdown_tx));
 
         let sock_map = Arc::downgrade(&self.data.sock_map.clone());
         let mut close_recv = self.close_event_recv.take().unwrap();
@@ -634,18 +657,34 @@ impl TunnelListener for UdpTunnelListener {
         });
 
         join_joinset_background(self.forward_tasks.clone(), "UdpTunnelListener".to_owned());
+        self.listened = true;
 
         Ok(())
     }
 
     async fn accept(&mut self) -> Result<Box<dyn super::Tunnel>, super::TunnelError> {
         tracing::info!("start udp accept: {:?}", self.addr);
-        if let Some(conn) = self.conn_recv.recv().await {
-            return Ok(conn);
+        let Some(shutdown_rx) = self.shutdown_rx.as_mut() else {
+            return Err(super::TunnelError::InternalError(
+                "udp listener not listening".to_owned(),
+            ));
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|closed| *closed) => {
+                self.socket = None;
+                self.data.socket = None;
+                self.data.sock_map.clear();
+                Err(super::TunnelError::InternalError(
+                    "udp listener closed".to_owned(),
+                ))
+            }
+            conn = self.conn_recv.recv() => {
+                conn.ok_or_else(|| {
+                    super::TunnelError::InternalError("udp accept error".to_owned())
+                })
+            }
         }
-        return Err(super::TunnelError::InternalError(
-            "udp accept error".to_owned(),
-        ));
     }
 
     fn local_url(&self) -> url::Url {
@@ -1250,5 +1289,25 @@ mod tests {
             .await
             .expect("Timeout waiting for v4 hole punch packet")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_listener_rebind_releases_old_socket_and_retains_port() {
+        let mut listener = UdpTunnelListener::new("udp://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let assigned_port = listener.local_url().port().unwrap();
+        assert!(assigned_port > 0);
+        let old_socket = Arc::downgrade(listener.get_socket().as_ref().unwrap());
+
+        listener.listen().await.unwrap();
+        assert_eq!(listener.local_url().port(), Some(assigned_port));
+        wait_for_condition(|| async { old_socket.upgrade().is_none() }, Duration::from_secs(1))
+            .await;
+
+        let mut connector =
+            UdpTunnelConnector::new(format!("udp://127.0.0.1:{assigned_port}").parse().unwrap());
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let _client = connector.connect().await.unwrap();
+        let _server = accept_task.await.unwrap();
     }
 }

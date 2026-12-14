@@ -524,6 +524,11 @@ impl GlobalCtx {
         }
     }
 
+    pub fn remove_running_listener(&self, url: &url::Url) {
+        let mut l = self.running_listeners.lock().unwrap();
+        l.retain(|existing| existing != url);
+    }
+
     pub fn get_vpn_portal_cidr(&self) -> Option<cidr::Ipv4Cidr> {
         self.config.get_vpn_portal_config().map(|x| x.client_cidr)
     }
