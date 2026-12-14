@@ -16,7 +16,7 @@ use axum::response::Response;
 use axum::routing::{delete, post};
 use axum::{Extension, Json, Router, extract::State, routing::get};
 use axum_login::tower_sessions::{ExpiredDeletion, SessionManagerLayer};
-use axum_login::{AuthManagerLayerBuilder, AuthUser, AuthzBackend, login_required};
+use axum_login::{AuthManagerLayerBuilder, AuthUser, login_required};
 use axum_messages::MessagesManagerLayer;
 use easytier::common::config::{ConfigLoader, TomlConfigLoader};
 use easytier::launcher::NetworkConfig;
@@ -133,13 +133,10 @@ impl RestfulServer {
         auth_session: AuthSession,
         State(client_mgr): AppState,
     ) -> Result<Json<ListSessionJsonResp>, HttpHandleError> {
-        let perms = auth_session
-            .backend
-            .get_group_permissions(auth_session.user.as_ref().unwrap())
-            .await
-            .unwrap();
-        println!("{:?}", perms);
-        let ret = client_mgr.list_sessions().await;
+        let Some(user) = auth_session.user else {
+            return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
+        };
+        let ret = client_mgr.list_sessions_by_user_id(user.id()).await;
         Ok(ListSessionJsonResp(ret).into())
     }
 
@@ -197,17 +194,15 @@ impl RestfulServer {
     }
 
     #[allow(unused_mut)]
-    pub async fn start(
-        mut self,
+    async fn build_app(
+        &mut self,
     ) -> Result<
         (
-            AbortOnDropHandle<()>,
+            Router,
             AbortOnDropHandle<tower_sessions::session_store::Result<()>>,
         ),
         anyhow::Error,
     > {
-        let listener = TcpListener::bind(self.bind_addr).await?;
-
         // Session layer.
         //
         // This uses `tower-sessions` to establish a layer that will provide the session
@@ -309,6 +304,21 @@ impl RestfulServer {
             app
         };
 
+        Ok((app, delete_task))
+    }
+
+    pub async fn start(
+        mut self,
+    ) -> Result<
+        (
+            AbortOnDropHandle<()>,
+            AbortOnDropHandle<tower_sessions::session_store::Result<()>>,
+        ),
+        anyhow::Error,
+    > {
+        let listener = TcpListener::bind(self.bind_addr).await?;
+        let (app, delete_task) = self.build_app().await?;
+
         let serve_task = AbortOnDropHandle::new(tokio::spawn(async move {
             let service = app.into_make_service_with_connect_info::<SocketAddr>();
             axum::serve(listener, service).await.unwrap();
@@ -384,5 +394,158 @@ async fn internal_auth_middleware(
                 r#"{"error":"unauthorized: invalid or missing X-Internal-Auth header"}"#,
             ))
             .unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restful::users::{Credentials, RegisterNewUser};
+    use crate::webhook::WebhookConfig;
+
+    #[tokio::test]
+    async fn sessions_endpoint_is_scoped_to_authenticated_user() {
+        let db = Db::memory_db().await;
+        let backend = Backend::new(db.clone());
+        backend
+            .register_new_user(&RegisterNewUser {
+                credentials: Credentials {
+                    username: "alice".to_string(),
+                    password: "password-alice".to_string(),
+                },
+                captcha: String::new(),
+            })
+            .await
+            .unwrap();
+        backend
+            .register_new_user(&RegisterNewUser {
+                credentials: Credentials {
+                    username: "bob".to_string(),
+                    password: "password-bob".to_string(),
+                },
+                captcha: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let alice_id = db.get_user_id_by_token("alice".to_string()).await.unwrap().unwrap();
+        let bob_id = db.get_user_id_by_token("bob".to_string()).await.unwrap().unwrap();
+
+        let feature_flags = Arc::new(FeatureFlags::default());
+        let webhook_config = Arc::new(WebhookConfig::new(
+            None,
+            None,
+            Some("secret-internal-token".to_string()),
+            None,
+            None,
+        ));
+        let client_mgr = Arc::new(ClientManager::new(
+            db.clone(),
+            None,
+            feature_flags.clone(),
+            webhook_config.clone(),
+        ));
+
+        let alice_machine = uuid::Uuid::new_v4();
+        let bob_machine = uuid::Uuid::new_v4();
+        client_mgr.storage().update_client(
+            StorageToken {
+                token: "alice".to_string(),
+                client_url: "tcp://127.0.0.1:2001".parse().unwrap(),
+                machine_id: alice_machine,
+                user_id: alice_id,
+            },
+            10,
+        );
+        client_mgr.storage().update_client(
+            StorageToken {
+                token: "bob".to_string(),
+                client_url: "tcp://127.0.0.1:2002".parse().unwrap(),
+                machine_id: bob_machine,
+                user_id: bob_id,
+            },
+            20,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = RestfulServer {
+            bind_addr: addr,
+            client_mgr,
+            feature_flags,
+            webhook_config,
+            db,
+            oidc_config: oidc::OidcConfig::disabled(),
+            web_router: None,
+        };
+        let (app, _delete_task) = server.build_app().await.unwrap();
+        let _serve = AbortOnDropHandle::new(tokio::spawn(async move {
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, service).await.unwrap();
+        }));
+
+        let http = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Unauthenticated requests to /api/v1/sessions must fail with 401.
+        let unauth_resp = http
+            .get(format!("{base}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Log in as Alice and verify only Alice's session is returned.
+        let login_resp = http
+            .post(format!("{base}/api/v1/auth/login"))
+            .header("Origin", &base)
+            .header("Host", addr.to_string())
+            .json(&serde_json::json!({
+                "username": "alice",
+                "password": "password-alice",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
+        let cookie = login_resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let alice_resp = http
+            .get(format!("{base}/api/v1/sessions"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_resp.status(), reqwest::StatusCode::OK);
+        let sessions: Vec<StorageToken> = alice_resp.json().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].user_id, alice_id);
+        assert_eq!(sessions[0].machine_id, alice_machine);
+        assert_eq!(sessions[0].token, "alice");
+
+        // Internal session listing endpoint remains protected by X-Internal-Auth.
+        let internal_unauth = http
+            .get(format!("{base}/api/internal/sessions"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(internal_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let internal_auth = http
+            .get(format!("{base}/api/internal/sessions"))
+            .header("X-Internal-Auth", "secret-internal-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(internal_auth.status(), reqwest::StatusCode::OK);
     }
 }

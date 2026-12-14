@@ -146,6 +146,10 @@ impl ClientManager {
         self.listeners_cnt.load(Ordering::Relaxed) > 0
     }
 
+    pub async fn list_sessions_by_user_id(&self, user_id: UserIdInDb) -> Vec<StorageToken> {
+        self.storage.list_user_client_tokens(user_id)
+    }
+
     pub async fn list_sessions(&self) -> Vec<StorageToken> {
         let sessions = self
             .client_sessions
@@ -210,6 +214,11 @@ impl ClientManager {
 
     pub(crate) fn db(&self) -> &Db {
         self.storage.db()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> &Storage {
+        &self.storage
     }
 
     fn lookup_location(

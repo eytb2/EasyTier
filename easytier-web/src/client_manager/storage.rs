@@ -114,6 +114,20 @@ impl Storage {
             .unwrap_or_default()
     }
 
+    /// List client sessions that belong to a single user only.
+    pub fn list_user_client_tokens(&self, user_id: UserIdInDb) -> Vec<StorageToken> {
+        self.0
+            .user_clients_map
+            .get(&user_id)
+            .map(|info_map| {
+                info_map
+                    .iter()
+                    .map(|info| info.value().storage_token.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn db(&self) -> &Db {
         &self.0.db
     }
@@ -173,5 +187,27 @@ mod tests {
         storage.remove_client(&user2_token);
 
         assert_eq!(storage.get_client_url_by_machine_id(2, &machine_id), None);
+    }
+
+    #[tokio::test]
+    async fn list_user_client_tokens_is_scoped_to_user() {
+        let storage = Storage::new(Db::memory_db().await);
+        let user1_token = make_storage_token(1, uuid::Uuid::new_v4(), "tcp://127.0.0.1:1001");
+        let user2_token = make_storage_token(2, uuid::Uuid::new_v4(), "tcp://127.0.0.1:1002");
+
+        storage.update_client(user1_token.clone(), 10);
+        storage.update_client(user2_token.clone(), 20);
+
+        let user1_sessions = storage.list_user_client_tokens(1);
+        assert_eq!(user1_sessions.len(), 1);
+        assert_eq!(user1_sessions[0].token, user1_token.token);
+        assert_eq!(user1_sessions[0].user_id, 1);
+
+        let user2_sessions = storage.list_user_client_tokens(2);
+        assert_eq!(user2_sessions.len(), 1);
+        assert_eq!(user2_sessions[0].token, user2_token.token);
+        assert_eq!(user2_sessions[0].user_id, 2);
+
+        assert!(storage.list_user_client_tokens(999).is_empty());
     }
 }
