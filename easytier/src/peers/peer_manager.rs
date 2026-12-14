@@ -1087,6 +1087,7 @@ impl PeerManager {
                         tx_metrics,
                         ret,
                         to_peer_id,
+                        false,
                     )
                     .await;
                     if ret.is_err() {
@@ -1460,6 +1461,7 @@ impl PeerManager {
             Some(&self.traffic_metrics),
             msg,
             dst_peer_id,
+            self.global_ctx.p2p_only(),
         )
         .await;
         if result.is_ok() {
@@ -1476,33 +1478,48 @@ impl PeerManager {
         direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
         msg: ZCPacket,
         dst_peer_id: PeerId,
+        p2p_only: bool,
     ) -> Result<(), Error> {
         let policy =
             Self::get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
         let packet_type = msg.peer_manager_header().unwrap().packet_type;
         let msg_len = msg.buf_len() as u64;
-        let send_result = if peers.has_peer(dst_peer_id) {
-            peers.send_msg_directly(msg, dst_peer_id).await
-        } else if foreign_network_client.has_next_hop(dst_peer_id) {
-            foreign_network_client.send_msg(msg, dst_peer_id).await
-        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
-            if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
-                relay_peer_map.send_msg(msg, dst_peer_id, policy).await
+        let send_result = async {
+            let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+                match peer.try_send_msg(msg).await? {
+                    None => return Ok(()),
+                    Some(_) if p2p_only => {
+                        return Err(Error::PeerNoConnectionError(dst_peer_id));
+                    }
+                    Some(msg) => msg,
+                }
             } else {
-                tracing::warn!(
-                    ?gateway,
-                    ?dst_peer_id,
-                    "cannot send msg to peer through gateway"
-                );
+                msg
+            };
+            if dst_peer_id == peers.my_peer_id() {
+                peers.send_msg_directly(msg, dst_peer_id).await
+            } else if foreign_network_client.has_next_hop(dst_peer_id) {
+                foreign_network_client.send_msg(msg, dst_peer_id).await
+            } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
+                if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
+                    relay_peer_map.send_msg(msg, dst_peer_id, policy).await
+                } else {
+                    tracing::warn!(
+                        ?gateway,
+                        ?dst_peer_id,
+                        "cannot send msg to peer through gateway"
+                    );
+                    Err(Error::RouteError(None))
+                }
+            } else if foreign_network_client.has_next_hop(dst_peer_id) {
+                // check foreign network again. so in happy path we can avoid extra check
+                foreign_network_client.send_msg(msg, dst_peer_id).await
+            } else {
+                tracing::debug!(?dst_peer_id, "no gateway for peer");
                 Err(Error::RouteError(None))
             }
-        } else if foreign_network_client.has_next_hop(dst_peer_id) {
-            // check foreign network again. so in happy path we can avoid extra check
-            foreign_network_client.send_msg(msg, dst_peer_id).await
-        } else {
-            tracing::debug!(?dst_peer_id, "no gateway for peer");
-            Err(Error::RouteError(None))
-        };
+        }
+        .await;
 
         if send_result.is_ok()
             && let Some(metrics) = direct_tx_metrics
@@ -1669,6 +1686,7 @@ impl PeerManager {
                 Some(&self.traffic_metrics),
                 msg,
                 cur_to_peer_id,
+                self.global_ctx.p2p_only(),
             )
             .await;
         }
@@ -1753,6 +1771,7 @@ impl PeerManager {
                 Some(&self.traffic_metrics),
                 msg,
                 *peer_id,
+                self.global_ctx.p2p_only(),
             )
             .await
             {
@@ -2443,6 +2462,7 @@ mod tests {
             Some(&peer_mgr.traffic_metrics),
             pkt,
             dst_peer_id,
+            false,
         )
         .await;
 
@@ -2512,6 +2532,7 @@ mod tests {
             Some(&peer_mgr.traffic_metrics),
             pkt,
             dst_peer_id,
+            false,
         )
         .await
         .unwrap();
@@ -2599,6 +2620,7 @@ mod tests {
             Some(&peer_mgr_a.traffic_metrics),
             pkt,
             peer_mgr_b.my_peer_id(),
+            false,
         )
         .await
         .unwrap();
@@ -2667,6 +2689,7 @@ mod tests {
             Some(&peer_mgr_a.traffic_metrics),
             pkt,
             peer_mgr_b.my_peer_id(),
+            false,
         )
         .await
         .unwrap();
@@ -2743,6 +2766,7 @@ mod tests {
             Some(&peer_mgr_a.traffic_metrics),
             pkt,
             peer_mgr_c.my_peer_id(),
+            false,
         )
         .await
         .unwrap();
@@ -2808,6 +2832,7 @@ mod tests {
             Some(&peer_mgr_a.traffic_metrics),
             pkt,
             peer_mgr_c.my_peer_id(),
+            false,
         )
         .await
         .unwrap();
@@ -3528,5 +3553,191 @@ mod tests {
         assert!(result.is_ok(), "a full host queue blocked the peer router");
         assert!(result.unwrap().is_none());
         assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
+    }
+
+    #[tokio::test]
+    async fn empty_peer_uses_relay_before_periodic_cleanup() {
+        use crate::{
+            peers::{
+                peer_conn::PeerConn,
+                peer_session::PeerSessionStore,
+                route_trait::{Route, RouteInterfaceBox},
+            },
+            proto::peer_rpc::RoutePeerInfo,
+            tunnel::ring::create_ring_tunnel_pair,
+        };
+        use std::collections::BTreeSet;
+
+        struct TestRelayRoute {
+            dst_peer_id: PeerId,
+            relay_peer_id: PeerId,
+            created_at: Instant,
+        }
+
+        #[async_trait::async_trait]
+        impl Route for TestRelayRoute {
+            async fn open(&self, _interface: RouteInterfaceBox) -> Result<u8, ()> {
+                Ok(0)
+            }
+
+            async fn close(&self) {}
+
+            async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
+                (peer_id == self.dst_peer_id).then_some(self.relay_peer_id)
+            }
+
+            async fn list_routes(&self) -> Vec<crate::proto::api::instance::Route> {
+                Vec::new()
+            }
+
+            async fn list_proxy_cidrs(&self) -> BTreeSet<cidr::Ipv4Cidr> {
+                BTreeSet::new()
+            }
+
+            async fn list_proxy_cidrs_v6(&self) -> BTreeSet<cidr::Ipv6Cidr> {
+                BTreeSet::new()
+            }
+
+            async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+                None
+            }
+
+            async fn get_peer_info_last_update_time(&self) -> Instant {
+                self.created_at
+            }
+
+            fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+                Arc::new(Vec::new())
+            }
+        }
+
+        let (s, _r) = create_packet_recv_chan();
+        let global_ctx = get_mock_global_ctx();
+        let peer_mgr = Arc::new(PeerManager::new(
+            RouteAlgoType::None,
+            global_ctx.clone(),
+            s,
+        ));
+        let my_id = peer_mgr.my_peer_id();
+        let direct_peer_id = my_id.wrapping_add(1);
+        let relay_peer_id = my_id.wrapping_add(2);
+
+        peer_mgr
+            .peers
+            .add_route(Arc::new(Box::new(TestRelayRoute {
+                dst_peer_id: direct_peer_id,
+                relay_peer_id,
+                created_at: Instant::now(),
+            })))
+            .await;
+
+        let sessions = Arc::new(PeerSessionStore::new());
+        let (direct_tx, mut direct_rx) = create_packet_recv_chan();
+        let (relay_tx, mut relay_rx) = create_packet_recv_chan();
+        let mut remote_conns = Vec::new();
+        let mut direct_conn_id = None;
+
+        for (peer_id, rx_sender) in [(direct_peer_id, direct_tx), (relay_peer_id, relay_tx)] {
+            let (left, right) = create_ring_tunnel_pair();
+            let mut client =
+                PeerConn::new(my_id, global_ctx.clone(), left, sessions.clone());
+            let mut server =
+                PeerConn::new(peer_id, global_ctx.clone(), right, sessions.clone());
+            let (hs_left, hs_right) = tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server(),
+            );
+            hs_left.unwrap();
+            hs_right.unwrap();
+            server.start_recv_loop(rx_sender).await;
+            if peer_id == direct_peer_id {
+                direct_conn_id = Some(client.get_conn_id());
+            }
+            peer_mgr.peers.add_new_peer_conn(client).await.unwrap();
+            remote_conns.push(server);
+        }
+
+        // Direct path works when connection is live.
+        let mut pkt = ZCPacket::new_with_payload(b"business data");
+        pkt.fill_peer_manager_hdr(my_id, direct_peer_id, PacketType::Data as u8);
+        PeerManager::send_msg_internal(
+            &peer_mgr.peers,
+            &peer_mgr.foreign_network_client,
+            &peer_mgr.relay_peer_map,
+            None,
+            pkt,
+            direct_peer_id,
+            false,
+        )
+        .await
+        .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(1), direct_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.payload(), b"business data");
+
+        // Close the only direct connection while keeping the empty Peer in PeerMap.
+        peer_mgr
+            .peers
+            .close_peer_conn(direct_peer_id, &direct_conn_id.unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer_mgr
+                .peers
+                .get_peer_by_id(direct_peer_id)
+                .unwrap()
+                .has_live_conns()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(peer_mgr.peers.has_peer(direct_peer_id));
+        assert_eq!(
+            peer_mgr
+                .peers
+                .get_gateway_peer_id(direct_peer_id, NextHopPolicy::LeastHop)
+                .await,
+            Some(relay_peer_id)
+        );
+
+        // p2p_only must still reject instead of falling back to relay.
+        let mut pkt_p2p = ZCPacket::new_with_payload(b"p2p only");
+        pkt_p2p.fill_peer_manager_hdr(my_id, direct_peer_id, PacketType::Data as u8);
+        let p2p_err = PeerManager::send_msg_internal(
+            &peer_mgr.peers,
+            &peer_mgr.foreign_network_client,
+            &peer_mgr.relay_peer_map,
+            None,
+            pkt_p2p,
+            direct_peer_id,
+            true,
+        )
+        .await;
+        assert!(matches!(p2p_err, Err(Error::PeerNoConnectionError(id)) if id == direct_peer_id));
+
+        // Normal traffic fails over to the relay hop before periodic cleanup runs.
+        let mut pkt_relay = ZCPacket::new_with_payload(b"business data");
+        pkt_relay.fill_peer_manager_hdr(my_id, direct_peer_id, PacketType::Data as u8);
+        PeerManager::send_msg_internal(
+            &peer_mgr.peers,
+            &peer_mgr.foreign_network_client,
+            &peer_mgr.relay_peer_map,
+            None,
+            pkt_relay,
+            direct_peer_id,
+            false,
+        )
+        .await
+        .unwrap();
+        let relayed = tokio::time::timeout(Duration::from_secs(1), relay_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(relayed.payload(), b"business data");
+        drop(remote_conns);
     }
 }

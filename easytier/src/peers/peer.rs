@@ -188,32 +188,50 @@ impl Peer {
 
     async fn select_conn(&self) -> Option<ArcPeerConn> {
         let default_conn_id = self.default_conn_id.load();
-        if let Some(conn) = self.conns.get(&default_conn_id) {
+        if let Some(conn) = self.conns.get(&default_conn_id)
+            && !conn.is_closed()
+        {
             return Some(conn.clone());
         }
 
         // find a conn with the smallest latency
+        let mut best_conn: Option<ArcPeerConn> = None;
         let mut min_latency = u64::MAX;
         for conn in self.conns.iter() {
+            if conn.value().is_closed() {
+                continue;
+            }
             let latency = conn.value().get_stats().latency_us;
             if latency < min_latency {
                 min_latency = latency;
-                self.default_conn_id.store(conn.get_conn_id());
+                best_conn = Some(conn.value().clone());
             }
         }
 
-        self.conns
-            .get(&self.default_conn_id.load())
-            .map(|conn| conn.clone())
+        if let Some(conn) = &best_conn {
+            self.default_conn_id.store(conn.get_conn_id());
+        } else {
+            self.default_conn_id.store(PeerConnId::default());
+        }
+
+        best_conn
     }
 
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
+        match self.try_send_msg(msg).await? {
+            None => Ok(()),
+            Some(_) => Err(Error::PeerNoConnectionError(self.peer_node_id)),
+        }
+    }
+
+    /// Returns the unsent packet only when no usable connection can be selected.
+    pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
         let Some(conn) = self.select_conn().await else {
-            return Err(Error::PeerNoConnectionError(self.peer_node_id));
+            return Ok(Some(msg));
         };
         conn.send_msg(msg).await?;
 
-        Ok(())
+        Ok(None)
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
