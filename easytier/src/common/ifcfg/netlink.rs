@@ -375,6 +375,22 @@ impl NetlinkIfConfiger {
     pub(crate) fn list_ipv6_route_messages() -> Result<Vec<RouteMessage>, Error> {
         Self::list_route_messages(AddressFamily::Inet6)
     }
+
+    fn is_easytier_route(
+        msg: &RouteMessage,
+        destination: IpAddr,
+        cidr_prefix: u8,
+        ifidx: u32,
+    ) -> bool {
+        // Only routes we added (RTPROT_STATIC), not the kernel's connected route.
+        if msg.header.protocol != RouteProtocol::Static {
+            return false;
+        }
+        let other_route: Route = msg.clone().into();
+        other_route.destination == destination
+            && other_route.prefix == cidr_prefix
+            && other_route.ifindex == Some(ifidx)
+    }
 }
 
 #[async_trait]
@@ -422,11 +438,7 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         let ifidx = NetlinkIfConfiger::get_interface_index(name)?;
 
         for msg in routes {
-            let other_route: Route = msg.clone().into();
-            if other_route.destination == std::net::IpAddr::V4(address)
-                && other_route.prefix == cidr_prefix
-                && other_route.ifindex == Some(ifidx)
-            {
+            if Self::is_easytier_route(&msg, IpAddr::V4(address), cidr_prefix, ifidx) {
                 send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
                 return Ok(());
             }
@@ -588,11 +600,7 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         let ifidx = NetlinkIfConfiger::get_interface_index(name)?;
 
         for msg in routes {
-            let other_route: Route = msg.clone().into();
-            if other_route.destination == std::net::IpAddr::V6(address)
-                && other_route.prefix == cidr_prefix
-                && other_route.ifindex == Some(ifidx)
-            {
+            if Self::is_easytier_route(&msg, IpAddr::V6(address), cidr_prefix, ifidx) {
                 send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
                 return Ok(());
             }
@@ -884,5 +892,53 @@ mod tests {
 
         let routes = NetlinkIfConfiger::list_ipv6_route_messages().unwrap();
         assert!(!has_route(&routes));
+    }
+
+    #[test]
+    fn route_match_requires_static_protocol() {
+        let mut msg = RouteMessage::default();
+        msg.header.address_family = AddressFamily::Inet;
+        msg.header.destination_prefix_length = 24;
+        msg.header.protocol = RouteProtocol::Kernel;
+        msg.attributes.push(RouteAttribute::Oif(7));
+        msg.attributes
+            .push(RouteAttribute::Destination(RouteAddress::Inet(
+                "10.144.144.0".parse().unwrap(),
+            )));
+
+        let dest = IpAddr::V4("10.144.144.0".parse().unwrap());
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
+
+        msg.header.protocol = RouteProtocol::Static;
+        assert!(NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 8));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn remove_route_keeps_kernel_connected_route() {
+        let iface = test_iface_name("kr");
+        let _link = ScopedDummyLink::new(&iface);
+        let ifcfg = NetlinkIfConfiger {};
+        run_cmd(&format!("ip addr add 10.144.144.1/24 dev {iface}"));
+        run_cmd(&format!("ip -6 addr add fd00:2621::1/64 dev {iface} nodad"));
+
+        // A peer advertises the local subnet: the route is added next to the kernel's one.
+        let v4 = "10.144.144.0".parse().unwrap();
+        let v6 = "fd00:2621::".parse().unwrap();
+        ifcfg.add_ipv4_route(&iface, v4, 24, None).await.unwrap();
+        ifcfg.add_ipv6_route(&iface, v6, 64, None).await.unwrap();
+
+        ifcfg.remove_ipv4_route(&iface, v4, 24).await.unwrap();
+        ifcfg.remove_ipv6_route(&iface, v6, 64).await.unwrap();
+
+        let v4_routes = run_cmd(&format!("ip -4 route show 10.144.144.0/24 dev {iface}"));
+        let v6_routes = run_cmd(&format!("ip -6 route show fd00:2621::/64 dev {iface}"));
+        for routes in [&v4_routes, &v6_routes] {
+            assert!(
+                routes.contains("proto kernel") && !routes.contains("metric 65535"),
+                "IPv4:\n{v4_routes}IPv6:\n{v6_routes}"
+            );
+        }
     }
 }

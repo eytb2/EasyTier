@@ -1084,8 +1084,9 @@ impl NicCtx {
                     err = ?ret,
                     "add route failed.",
                 );
+            } else {
+                cur_proxy_cidrs.insert(cidr);
             }
-            cur_proxy_cidrs.insert(cidr);
         }
     }
 
@@ -1459,5 +1460,73 @@ mod tests {
         //     let tmp = EthernetPacket::new(tmp.get_bytes());
         //     println!("ret: {:?}", tmp.unwrap());
         // }
+    }
+
+    #[tokio::test]
+    async fn apply_route_changes_skips_recording_failed_route_adds() {
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        struct MockIfcfg {
+            fail_add: bool,
+            removed: Mutex<Vec<(Ipv4Addr, u8)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl super::IfConfiguerTrait for MockIfcfg {
+            async fn add_ipv4_route(
+                &self,
+                _name: &str,
+                _address: Ipv4Addr,
+                _cidr_prefix: u8,
+                _cost: Option<i32>,
+            ) -> Result<(), Error> {
+                if self.fail_add {
+                    Err(anyhow::anyhow!("route add failed").into())
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn remove_ipv4_route(
+                &self,
+                _name: &str,
+                address: Ipv4Addr,
+                cidr_prefix: u8,
+            ) -> Result<(), Error> {
+                self.removed.lock().unwrap().push((address, cidr_prefix));
+                Ok(())
+            }
+        }
+
+        let net_ns = crate::common::netns::NetNS::new(None);
+        let cidr: cidr::Ipv4Cidr = "10.144.144.0/24".parse().unwrap();
+        let mut cur_proxy_cidrs = super::BTreeSet::new();
+        let ifcfg = MockIfcfg {
+            fail_add: true,
+            removed: Mutex::new(Vec::new()),
+        };
+
+        super::NicCtx::apply_route_changes(
+            &ifcfg,
+            "et0",
+            &net_ns,
+            &mut cur_proxy_cidrs,
+            vec![cidr],
+            vec![],
+        )
+        .await;
+        assert!(!cur_proxy_cidrs.contains(&cidr));
+
+        super::NicCtx::apply_route_changes(
+            &ifcfg,
+            "et0",
+            &net_ns,
+            &mut cur_proxy_cidrs,
+            vec![],
+            vec![cidr],
+        )
+        .await;
+        assert!(ifcfg.removed.lock().unwrap().is_empty());
     }
 }
