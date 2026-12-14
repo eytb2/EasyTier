@@ -2172,10 +2172,13 @@ mod tests {
         sync::Arc,
         time::{Duration, Instant},
     };
+    use tokio::sync::mpsc;
 
     use crate::{
         common::{
+            PeerId,
             config::Flags,
+            error::Error,
             global_ctx::{NetworkIdentity, tests::get_mock_global_ctx},
             stats_manager::{LabelSet, LabelType, MetricName},
         },
@@ -2185,7 +2188,7 @@ mod tests {
         },
         instance::listeners::create_listener_by_url,
         peers::{
-            create_packet_recv_chan,
+            PeerPacketFilter, create_packet_recv_chan,
             peer_conn::tests::set_secure_mode_cfg,
             peer_manager::RouteAlgoType,
             peer_rpc::tests::register_service,
@@ -2208,7 +2211,7 @@ mod tests {
         },
     };
 
-    use super::PeerManager;
+    use super::{NicPacketProcessor, PeerManager};
 
     async fn create_lazy_peer_manager() -> Arc<PeerManager> {
         let peer_mgr = create_mock_peer_manager_with_mock_stun(NatType::Unknown).await;

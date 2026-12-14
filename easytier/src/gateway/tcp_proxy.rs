@@ -1232,7 +1232,7 @@ impl<C: NatDstConnector> TcpProxyRpcService<C> {
 mod tests {
     use super::*;
     use crate::common::global_ctx::tests::get_mock_global_ctx;
-    use crate::peers::peer_manager::{RouteAlgoType, create_packet_recv_chan};
+    use crate::peers::{create_packet_recv_chan, peer_manager::RouteAlgoType};
     use pnet::packet::tcp::TcpFlags;
     use tokio::io::AsyncReadExt;
 

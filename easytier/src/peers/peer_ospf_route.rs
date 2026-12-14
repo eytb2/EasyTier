@@ -4293,7 +4293,9 @@ mod tests {
         time::{Duration, SystemTime},
     };
 
-    use super::{NextHopInfo, PeerRoute, REMOVE_DEAD_PEER_INFO_AFTER, RouteConnInfo};
+    use super::{
+        ConnInfo, NextHopInfo, PeerConnInfo, PeerRoute, REMOVE_DEAD_PEER_INFO_AFTER, RouteConnInfo,
+    };
     use crate::{
         common::{
             PeerId,
@@ -6824,7 +6826,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_peer_resync_recovers_expired_multihop_route() {
-        use crate::proto::peer_rpc::{PeerConnInfo, RouteConnPeerList, SyncRouteInfoResponse};
+        use crate::proto::peer_rpc::{RouteConnPeerList, SyncRouteInfoResponse};
 
         for use_bitmap in [false, true] {
             // B(1) -- C(2) -- A(3) -- D(4). Only B expires A's old metadata.
@@ -6999,7 +7001,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_peer_resync_discards_collected_and_rejected_peers() {
-        use crate::proto::peer_rpc::{PeerConnInfo, RouteConnPeerList};
+        use crate::proto::peer_rpc::RouteConnPeerList;
         use super::SyncRouteSession;
 
         let service = PeerRouteServiceImpl::new(1, get_mock_global_ctx());
@@ -7035,7 +7037,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_peer_resync_does_not_repeat_metadata_for_absent_connection_rows() {
-        use crate::proto::peer_rpc::{PeerConnInfo, RouteConnPeerList, SyncRouteInfoResponse};
+        use crate::proto::peer_rpc::{RouteConnPeerList, SyncRouteInfoResponse};
         use super::SyncRouteSession;
 
         let service = PeerRouteServiceImpl::new(1, get_mock_global_ctx());

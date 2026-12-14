@@ -1637,7 +1637,7 @@ pub mod tests {
     use super::*;
     use crate::common::config::PeerConfig;
     use crate::common::global_ctx::GlobalCtx;
-    use crate::common::global_ctx::tests::get_mock_global_ctx;
+    use crate::common::global_ctx::tests::{get_mock_global_ctx, get_mock_global_ctx_with_network};
     use crate::common::new_peer_id;
     use crate::common::stats_manager::{LabelSet, LabelType, MetricName};
     use crate::peers::create_packet_recv_chan;

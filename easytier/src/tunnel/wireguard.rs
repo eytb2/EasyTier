@@ -600,7 +600,7 @@ impl TunnelListener for WgTunnelListener {
 
         let addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
         let tunnel_url: TunnelUrl = self.addr.clone().into();
-        let socket = Arc::new(
+        let socket: Arc<UdpSocket> = Arc::new(
             bind()
                 .addr(addr)
                 .only_v6(true)
