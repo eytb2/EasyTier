@@ -2,7 +2,7 @@ use anyhow::Context;
 use cidr::Ipv4Inet;
 use core::panic;
 use crossbeam::atomic::AtomicCell;
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 use pnet::packet::MutablePacket;
 use pnet::packet::Packet;
 use pnet::packet::ip::IpNextHeaderProtocols;
@@ -10,7 +10,7 @@ use pnet::packet::ipv4::{Ipv4Packet, MutableIpv4Packet};
 use pnet::packet::tcp::{MutableTcpPacket, TcpPacket, ipv4_checksum};
 use socket2::{SockRef, TcpKeepalive};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicU16};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional};
@@ -55,6 +55,9 @@ pub(crate) trait NatDstConnector: Send + Sync + Clone + 'static {
         real_dst_ip: &mut Ipv4Addr,
     ) -> bool;
     fn transport_type(&self) -> TcpProxyEntryTransportType;
+    fn smoltcp_listener_port() -> u16 {
+        8899
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,12 +115,18 @@ impl NatDstConnector for NatDstTcpConnector {
 
 type NatDstEntryState = TcpProxyEntryState;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct TcpNatFlowKey {
+    src: SocketAddr,
+    mapped_dst: SocketAddr,
+}
+
 #[derive(Debug)]
 pub struct NatDstEntry {
     id: uuid::Uuid,
-    src: SocketAddr,
+    flow: TcpNatFlowKey,
+    translated_src: SocketAddr,
     real_dst: SocketAddr,
-    mapped_dst: SocketAddr,
     start_time: Instant,
     start_time_local: chrono::DateTime<chrono::Local>,
     tasks: Mutex<JoinSet<()>>,
@@ -125,12 +134,12 @@ pub struct NatDstEntry {
 }
 
 impl NatDstEntry {
-    pub fn new(src: SocketAddr, real_dst: SocketAddr, mapped_dst: SocketAddr) -> Self {
+    fn new(flow: TcpNatFlowKey, translated_src: SocketAddr, real_dst: SocketAddr) -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
-            src,
+            flow,
+            translated_src,
             real_dst,
-            mapped_dst,
             start_time: Instant::now(),
             start_time_local: chrono::Local::now(),
             tasks: Mutex::new(JoinSet::new()),
@@ -138,9 +147,17 @@ impl NatDstEntry {
         }
     }
 
+    pub fn src(&self) -> SocketAddr {
+        self.flow.src
+    }
+
+    pub fn mapped_dst(&self) -> SocketAddr {
+        self.flow.mapped_dst
+    }
+
     fn parse_as_pb(&self, transport_type: TcpProxyEntryTransportType) -> TcpProxyEntry {
         TcpProxyEntry {
-            src: Some(self.src.into()),
+            src: Some(self.src().into()),
             dst: Some(self.real_dst.into()),
             start_time: self.start_time_local.timestamp() as u64,
             state: self.state.load().into(),
@@ -236,12 +253,13 @@ impl SmolTcpListener {
         tx: mpsc::UnboundedSender<SmolTcpAcceptResult>,
         net: Arc<Mutex<Option<Net>>>,
         tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+        local_port: u16,
     ) {
         let locked_net = net.lock().await;
         let mut tcp = locked_net
             .as_ref()
             .unwrap()
-            .tcp_bind("0.0.0.0:8899".parse().unwrap())
+            .tcp_bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), local_port))
             .await
             .unwrap();
         tasks.lock().unwrap().spawn(async move {
@@ -305,24 +323,32 @@ impl ProxyTcpListener {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpProxyPacketAction {
+    Handled { new_syn: bool },
+    Drop,
+    Pass,
+}
+
 type ArcNatDstEntry = Arc<NatDstEntry>;
 
-type SynSockMap = Arc<DashMap<SocketAddr, ArcNatDstEntry>>;
+type FlowSockMap = Arc<DashMap<TcpNatFlowKey, ArcNatDstEntry>>;
 type ConnSockMap = Arc<DashMap<uuid::Uuid, ArcNatDstEntry>>;
-// peer src addr to nat entry, when respond tcp packet, should modify the tcp src addr to the nat entry's dst addr
-type AddrConnSockMap = Arc<DashMap<SocketAddr, ArcNatDstEntry>>;
+// translated peer src addr -> nat entry, used by accept() and NIC return-path NAT restoration
+type TranslatedSrcSockMap = Arc<DashMap<SocketAddr, ArcNatDstEntry>>;
 
 #[derive(Debug)]
 pub struct TcpProxy<C: NatDstConnector> {
     global_ctx: Arc<GlobalCtx>,
     peer_manager: Weak<PeerManager>,
     local_port: AtomicU16,
+    next_translated_port: AtomicU16,
 
     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
 
-    syn_map: SynSockMap,
+    flow_map: FlowSockMap,
     conn_map: ConnSockMap,
-    addr_conn_map: AddrConnSockMap,
+    translated_src_map: TranslatedSrcSockMap,
 
     cidr_set: CidrSet,
 
@@ -340,20 +366,22 @@ pub struct TcpProxy<C: NatDstConnector> {
 #[async_trait::async_trait]
 impl<C: NatDstConnector> PeerPacketFilter for TcpProxy<C> {
     async fn try_process_packet_from_peer(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
-        if self.try_handle_peer_packet(&mut packet).await.is_some() {
-            if self.is_smoltcp_enabled() {
-                let smoltcp_stack_sender = self.smoltcp_stack_sender.as_ref().unwrap();
-                if let Err(e) = smoltcp_stack_sender.try_send(packet) {
-                    tracing::error!("send to smoltcp stack failed: {:?}", e);
+        match self.try_handle_peer_packet(&mut packet).await {
+            TcpProxyPacketAction::Handled { .. } => {
+                if self.is_smoltcp_enabled() {
+                    let smoltcp_stack_sender = self.smoltcp_stack_sender.as_ref().unwrap();
+                    if let Err(e) = smoltcp_stack_sender.try_send(packet) {
+                        tracing::error!("send to smoltcp stack failed: {:?}", e);
+                    }
+                } else if let Some(peer_manager) = self.get_peer_manager()
+                    && let Err(e) = peer_manager.get_nic_channel().send(packet).await
+                {
+                    tracing::error!("send to nic failed: {:?}", e);
                 }
-            } else if let Some(peer_manager) = self.get_peer_manager()
-                && let Err(e) = peer_manager.get_nic_channel().send(packet).await
-            {
-                tracing::error!("send to nic failed: {:?}", e);
+                None
             }
-            return None;
-        } else {
-            Some(packet)
+            TcpProxyPacketAction::Drop => None,
+            TcpProxyPacketAction::Pass => Some(packet),
         }
     }
 }
@@ -394,19 +422,14 @@ impl<C: NatDstConnector> NicPacketFilter for TcpProxy<C> {
         }
 
         tracing::trace!(dst_addr = ?dst_addr, "tcp packet try find entry");
-        let entry = if let Some(entry) = self.addr_conn_map.get(&dst_addr) {
-            entry
-        } else {
-            let Some(syn_entry) = self.syn_map.get(&dst_addr) else {
-                return false;
-            };
-            syn_entry
+        let Some(entry) = self.translated_src_map.get(&dst_addr) else {
+            return false;
         };
         let nat_entry = entry.clone();
         drop(entry);
-        assert_eq!(nat_entry.src, dst_addr);
+        assert_eq!(nat_entry.translated_src, dst_addr);
 
-        let IpAddr::V4(ip) = nat_entry.mapped_dst.ip() else {
+        let IpAddr::V4(ip) = nat_entry.mapped_dst().ip() else {
             panic!("v4 nat entry src ip is not v4");
         };
 
@@ -427,6 +450,7 @@ impl<C: NatDstConnector> NicPacketFilter for TcpProxy<C> {
 
         let mut tcp_packet = MutableTcpPacket::new(ip_packet.payload_mut()).unwrap();
         tcp_packet.set_source(nat_entry.real_dst.port());
+        tcp_packet.set_destination(nat_entry.src().port());
 
         Self::update_tcp_packet_checksum(&mut tcp_packet, &ip, &dst);
         drop(tcp_packet);
@@ -448,11 +472,12 @@ impl<C: NatDstConnector> TcpProxy<C> {
             peer_manager: Arc::downgrade(&peer_manager),
 
             local_port: AtomicU16::new(0),
+            next_translated_port: AtomicU16::new(1),
             tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
 
-            syn_map: Arc::new(DashMap::new()),
+            flow_map: Arc::new(DashMap::new()),
             conn_map: Arc::new(DashMap::new()),
-            addr_conn_map: Arc::new(DashMap::new()),
+            translated_src_map: Arc::new(DashMap::new()),
 
             cidr_set: CidrSet::new(global_ctx),
 
@@ -464,7 +489,7 @@ impl<C: NatDstConnector> TcpProxy<C> {
             #[cfg(feature = "smoltcp")]
             smoltcp_listener_tx: std::sync::Mutex::new(None),
 
-            enable_smoltcp: Arc::new(AtomicBool::new(true)),
+            enable_smoltcp: Arc::new(AtomicBool::new(false)),
 
             connector,
         })
@@ -509,21 +534,39 @@ impl<C: NatDstConnector> TcpProxy<C> {
         Ok(())
     }
 
+    fn cleanup_expired_syn_in(
+        flow_map: &FlowSockMap,
+        translated_src_map: &TranslatedSrcSockMap,
+        expiry: Duration,
+    ) {
+        flow_map.retain(|_, entry| {
+            let expired = entry.start_time.elapsed() > expiry
+                && entry
+                    .state
+                    .compare_exchange(NatDstEntryState::SynReceived, NatDstEntryState::Closed)
+                    .is_ok();
+            if expired {
+                tracing::warn!(entry = ?entry, "syn nat entry expired");
+                translated_src_map
+                    .remove_if(&entry.translated_src, |_, current| current.id == entry.id);
+            }
+            !expired
+        });
+        flow_map.shrink_to_fit();
+        translated_src_map.shrink_to_fit();
+    }
+
     async fn run_syn_map_cleaner(&self) -> Result<()> {
-        let syn_map = self.syn_map.clone();
+        let flow_map = self.flow_map.clone();
+        let translated_src_map = self.translated_src_map.clone();
         let tasks = self.tasks.clone();
         let syn_map_cleaner_task = async move {
             loop {
-                syn_map.retain(|_, entry| {
-                    if entry.start_time.elapsed() > Duration::from_secs(30) {
-                        tracing::warn!(entry = ?entry, "syn nat entry expired");
-                        entry.state.store(NatDstEntryState::Closed);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                syn_map.shrink_to_fit();
+                Self::cleanup_expired_syn_in(
+                    &flow_map,
+                    &translated_src_map,
+                    Duration::from_secs(30),
+                );
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         };
@@ -548,8 +591,10 @@ impl<C: NatDstConnector> TcpProxy<C> {
             // use smoltcp network stack
 
             use crate::gateway::tokio_smoltcp::BufferSize;
-            self.local_port
-                .store(8899, std::sync::atomic::Ordering::Relaxed);
+            self.local_port.store(
+                C::smoltcp_listener_port(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
 
             let mut cap = smoltcp::phy::DeviceCapabilities::default();
             cap.max_transmission_unit = 1280;
@@ -645,15 +690,41 @@ impl<C: NatDstConnector> TcpProxy<C> {
         }
     }
 
+    fn accept_connection_in(
+        flow_map: &FlowSockMap,
+        translated_src_map: &TranslatedSrcSockMap,
+        conn_map: &ConnSockMap,
+        socket_addr: SocketAddr,
+    ) -> Option<ArcNatDstEntry> {
+        let entry = translated_src_map.get(&socket_addr)?.clone();
+        if entry
+            .state
+            .compare_exchange(
+                NatDstEntryState::SynReceived,
+                NatDstEntryState::ConnectingDst,
+            )
+            .is_err()
+        {
+            if entry.state.load() == NatDstEntryState::Closed {
+                Self::remove_indices(flow_map, translated_src_map, &entry);
+            }
+            return None;
+        }
+
+        let old_nat_val = conn_map.insert(entry.id, entry.clone());
+        assert!(old_nat_val.is_none());
+        Some(entry)
+    }
+
     async fn run_listener(&self) -> Result<()> {
         // bind on both v4 & v6
         let mut tcp_listener = self.get_proxy_listener().await?;
 
         let global_ctx = self.global_ctx.clone();
         let tasks = Arc::downgrade(&self.tasks);
-        let syn_map = self.syn_map.clone();
+        let flow_map = self.flow_map.clone();
         let conn_map = self.conn_map.clone();
-        let addr_conn_map = self.addr_conn_map.clone();
+        let translated_src_map = self.translated_src_map.clone();
         let connector = self.connector.clone();
         let accept_task = async move {
             let conn_map = conn_map.clone();
@@ -676,30 +747,25 @@ impl<C: NatDstConnector> TcpProxy<C> {
                     socket_addr.set_ip(IpAddr::V4(my_ip));
                 }
 
-                let Some(entry) = syn_map.get(&socket_addr) else {
+                let Some(entry_clone) = Self::accept_connection_in(
+                    &flow_map,
+                    &translated_src_map,
+                    &conn_map,
+                    socket_addr,
+                ) else {
                     tracing::error!(
                         ?my_ip,
                         ?socket_addr,
-                        "tcp connection from unknown source, ignore it"
+                        "tcp connection from unknown or closed source, ignore it"
                     );
                     continue;
                 };
                 tracing::info!(
                     ?socket_addr,
+                    src = ?entry_clone.src(),
                     "tcp connection accepted for proxy, nat dst: {:?}",
-                    entry.real_dst
+                    entry_clone.real_dst
                 );
-                assert_eq!(entry.state.load(), NatDstEntryState::SynReceived);
-
-                let entry_clone = entry.clone();
-                drop(entry);
-                syn_map.remove_if(&socket_addr, |_, entry| entry.id == entry_clone.id);
-
-                entry_clone.state.store(NatDstEntryState::ConnectingDst);
-
-                let _ = addr_conn_map.insert(entry_clone.src, entry_clone.clone());
-                let old_nat_val = conn_map.insert(entry_clone.id, entry_clone.clone());
-                assert!(old_nat_val.is_none());
 
                 let Some(tasks) = tasks.upgrade() else {
                     tracing::error!("tcp proxy tasks is dropped, exit accept loop");
@@ -710,8 +776,9 @@ impl<C: NatDstConnector> TcpProxy<C> {
                     connector.clone(),
                     global_ctx.clone(),
                     tcp_stream,
+                    flow_map.clone(),
                     conn_map.clone(),
-                    addr_conn_map.clone(),
+                    translated_src_map.clone(),
                     entry_clone,
                 ));
             }
@@ -724,18 +791,35 @@ impl<C: NatDstConnector> TcpProxy<C> {
         Ok(())
     }
 
+    fn remove_indices(
+        flow_map: &FlowSockMap,
+        translated_src_map: &TranslatedSrcSockMap,
+        nat_entry: &NatDstEntry,
+    ) {
+        flow_map.remove_if(&nat_entry.flow, |_, current| current.id == nat_entry.id);
+        translated_src_map.remove_if(&nat_entry.translated_src, |_, current| {
+            current.id == nat_entry.id
+        });
+    }
+
     fn remove_entry_from_all_conn_map(
+        flow_map: FlowSockMap,
         conn_map: ConnSockMap,
-        addr_conn_map: AddrConnSockMap,
+        translated_src_map: TranslatedSrcSockMap,
         nat_entry: ArcNatDstEntry,
     ) {
-        conn_map.remove(&nat_entry.id);
-        addr_conn_map.remove_if(&nat_entry.src, |_, entry| entry.id == nat_entry.id);
+        let Some((_, entry)) = conn_map.remove(&nat_entry.id) else {
+            return;
+        };
+        Self::remove_indices(&flow_map, &translated_src_map, &entry);
         if conn_map.capacity() - conn_map.len() > 16 {
             conn_map.shrink_to_fit();
         }
-        if addr_conn_map.capacity() - addr_conn_map.len() > 16 {
-            addr_conn_map.shrink_to_fit();
+        if flow_map.capacity() - flow_map.len() > 16 {
+            flow_map.shrink_to_fit();
+        }
+        if translated_src_map.capacity() - translated_src_map.len() > 16 {
+            translated_src_map.shrink_to_fit();
         }
     }
 
@@ -743,8 +827,9 @@ impl<C: NatDstConnector> TcpProxy<C> {
         connector: C,
         global_ctx: ArcGlobalCtx,
         src_tcp_stream: ProxyTcpStream,
+        flow_map: FlowSockMap,
         conn_map: ConnSockMap,
-        addr_conn_map: AddrConnSockMap,
+        translated_src_map: TranslatedSrcSockMap,
         nat_entry: ArcNatDstEntry,
     ) {
         if let Err(e) = src_tcp_stream.set_nodelay(true) {
@@ -758,7 +843,12 @@ impl<C: NatDstConnector> TcpProxy<C> {
                 nat_entry.real_dst.port()
             );
             nat_entry.state.store(NatDstEntryState::Closed);
-            Self::remove_entry_from_all_conn_map(conn_map, addr_conn_map, nat_entry);
+            Self::remove_entry_from_all_conn_map(
+                flow_map,
+                conn_map,
+                translated_src_map,
+                nat_entry,
+            );
             return;
         }
 
@@ -780,16 +870,21 @@ impl<C: NatDstConnector> TcpProxy<C> {
                     ))
                     .with_label_type(LabelType::DstIp(nat_dst.ip().to_string()))
                     .with_label_type(LabelType::MappedDstIp(
-                        nat_entry.mapped_dst.ip().to_string(),
+                        nat_entry.mapped_dst().ip().to_string(),
                     )),
             )
             .inc();
 
         let _guard = global_ctx.net_ns.guard();
-        let Ok(dst_tcp_stream) = connector.connect(nat_entry.src, nat_dst).await else {
+        let Ok(dst_tcp_stream) = connector.connect(nat_entry.src(), nat_dst).await else {
             tracing::error!("connect to dst failed: {:?}", nat_entry);
             nat_entry.state.store(NatDstEntryState::Closed);
-            Self::remove_entry_from_all_conn_map(conn_map, addr_conn_map, nat_entry);
+            Self::remove_entry_from_all_conn_map(
+                flow_map,
+                conn_map,
+                translated_src_map,
+                nat_entry,
+            );
             return;
         };
         drop(_guard);
@@ -802,8 +897,9 @@ impl<C: NatDstConnector> TcpProxy<C> {
         Self::handle_nat_connection(
             src_tcp_stream,
             dst_tcp_stream,
+            flow_map,
             conn_map,
-            addr_conn_map,
+            translated_src_map,
             nat_entry,
         )
         .await;
@@ -812,8 +908,9 @@ impl<C: NatDstConnector> TcpProxy<C> {
     async fn handle_nat_connection(
         mut src_tcp_stream: ProxyTcpStream,
         mut dst_tcp_stream: C::DstStream,
+        flow_map: FlowSockMap,
         conn_map: ConnSockMap,
-        addr_conn_map: AddrConnSockMap,
+        translated_src_map: TranslatedSrcSockMap,
         nat_entry: ArcNatDstEntry,
     ) {
         let nat_entry_clone = nat_entry.clone();
@@ -836,7 +933,12 @@ impl<C: NatDstConnector> TcpProxy<C> {
             // sleep later so the fin packet can be processed
             tokio::time::sleep(Duration::from_secs(10)).await;
 
-            Self::remove_entry_from_all_conn_map(conn_map, addr_conn_map, nat_entry_clone);
+            Self::remove_entry_from_all_conn_map(
+                flow_map,
+                conn_map,
+                translated_src_map,
+                nat_entry_clone,
+            );
         });
     }
 
@@ -876,15 +978,72 @@ impl<C: NatDstConnector> TcpProxy<C> {
         local_ip.first_address()
     }
 
-    async fn try_handle_peer_packet(&self, packet: &mut ZCPacket) -> Option<()> {
+    fn allocate_entry(
+        &self,
+        flow: TcpNatFlowKey,
+        real_dst: SocketAddr,
+    ) -> Option<ArcNatDstEntry> {
+        let local_port = self.get_local_port();
+        for _ in 0..u16::MAX {
+            let translated_port = self
+                .next_translated_port
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |port| {
+                    Some(if port == u16::MAX { 1 } else { port + 1 })
+                })
+                .expect("translated port counter update cannot fail");
+            if translated_port == local_port {
+                continue;
+            }
+            let translated_src = SocketAddr::new(flow.src.ip(), translated_port);
+            let Entry::Vacant(slot) = self.translated_src_map.entry(translated_src) else {
+                continue;
+            };
+            let entry = Arc::new(NatDstEntry::new(flow, translated_src, real_dst));
+            slot.insert(entry.clone());
+            return Some(entry);
+        }
+        None
+    }
+
+    fn entry_for_syn(
+        &self,
+        flow: TcpNatFlowKey,
+        real_dst: SocketAddr,
+    ) -> Option<(ArcNatDstEntry, bool)> {
+        match self.flow_map.entry(flow) {
+            Entry::Occupied(mut slot) => {
+                let entry = slot.get();
+                if !matches!(
+                    entry.state.load(),
+                    NatDstEntryState::ClosingSrc
+                        | NatDstEntryState::ClosingDst
+                        | NatDstEntryState::Closed
+                ) {
+                    return Some((entry.clone(), false));
+                }
+                let entry = self.allocate_entry(flow, real_dst)?;
+                slot.insert(entry.clone());
+                Some((entry, true))
+            }
+            Entry::Vacant(slot) => {
+                let entry = self.allocate_entry(flow, real_dst)?;
+                slot.insert(entry.clone());
+                Some((entry, true))
+            }
+        }
+    }
+
+    async fn try_handle_peer_packet(&self, packet: &mut ZCPacket) -> TcpProxyPacketAction {
         if !self
             .connector
             .check_packet_from_peer_fast(&self.cidr_set, &self.global_ctx)
         {
-            return None;
+            return TcpProxyPacketAction::Pass;
         }
 
-        let ipv4_inet = self.get_local_inet()?;
+        let Some(ipv4_inet) = self.get_local_inet() else {
+            return TcpProxyPacketAction::Pass;
+        };
         let ipv4_addr = ipv4_inet.address();
         {
             let hdr = packet.peer_manager_header().unwrap();
@@ -893,17 +1052,19 @@ impl<C: NatDstConnector> TcpProxy<C> {
                 && hdr.packet_type != PacketType::DataWithQuicSrcModified as u8)
                 || hdr.is_no_proxy()
             {
-                return None;
+                return TcpProxyPacketAction::Pass;
             };
         }
 
         let origin_ip = {
             let payload_bytes = packet.mut_payload();
-            let ipv4 = Ipv4Packet::new(payload_bytes)?;
+            let Some(ipv4) = Ipv4Packet::new(payload_bytes) else {
+                return TcpProxyPacketAction::Pass;
+            };
             if ipv4.get_version() != 4
                 || ipv4.get_next_level_protocol() != IpNextHeaderProtocols::Tcp
             {
-                return None;
+                return TcpProxyPacketAction::Pass;
             }
 
             ipv4.get_destination()
@@ -918,7 +1079,7 @@ impl<C: NatDstConnector> TcpProxy<C> {
             &origin_ip,
             &mut real_dst_ip,
         ) {
-            return None;
+            return TcpProxyPacketAction::Pass;
         }
 
         // restore to data packet
@@ -932,20 +1093,38 @@ impl<C: NatDstConnector> TcpProxy<C> {
 
         let source_ip = ip_packet.get_source();
         let source_port = tcp_packet.get_source();
-        let src = SocketAddr::V4(SocketAddrV4::new(source_ip, source_port));
+        let dest_ip = ip_packet.get_destination();
+        let dest_port = tcp_packet.get_destination();
+        let flow = TcpNatFlowKey {
+            src: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
+            mapped_dst: SocketAddr::V4(SocketAddrV4::new(dest_ip, dest_port)),
+        };
 
         let is_tcp_syn = tcp_packet.get_flags() & pnet::packet::tcp::TcpFlags::SYN != 0;
         let is_tcp_ack = tcp_packet.get_flags() & pnet::packet::tcp::TcpFlags::ACK != 0;
-        if is_tcp_syn && !is_tcp_ack {
-            let dest_ip = ip_packet.get_destination();
-            let dest_port = tcp_packet.get_destination();
-            let mapped_dst = SocketAddr::V4(SocketAddrV4::new(dest_ip, dest_port));
+        let (entry, new_syn) = if is_tcp_syn && !is_tcp_ack {
             let real_dst = SocketAddr::V4(SocketAddrV4::new(real_dst_ip, dest_port));
+            let Some(entry) = self.entry_for_syn(flow, real_dst) else {
+                tracing::error!(?flow, "tcp proxy translated source ports exhausted");
+                return TcpProxyPacketAction::Drop;
+            };
+            entry
+        } else {
+            let Some(entry) = self.flow_map.get(&flow) else {
+                // if not in flow map, may forwarding n2n packet
+                return TcpProxyPacketAction::Pass;
+            };
+            (entry.clone(), false)
+        };
 
-            let old_val = self
-                .syn_map
-                .insert(src, Arc::new(NatDstEntry::new(src, real_dst, mapped_dst)));
-            tracing::info!(src = ?src, ?real_dst, ?mapped_dst, old_entry = ?old_val, "tcp syn received");
+        if new_syn {
+            tracing::info!(
+                src = ?entry.src(),
+                translated_src = ?entry.translated_src,
+                real_dst = ?entry.real_dst,
+                mapped_dst = ?entry.mapped_dst(),
+                "tcp syn received"
+            );
 
             // if smoltcp is enabled, add the listener to the net
             #[cfg(feature = "smoltcp")]
@@ -955,13 +1134,11 @@ impl<C: NatDstConnector> TcpProxy<C> {
                     smoltcp_listener_tx,
                     self.smoltcp_net.clone(),
                     self.tasks.clone(),
+                    self.get_local_port(),
                 )
                 .await;
-                tracing::info!("smol tcp listener added for src: {:?}", src);
+                tracing::info!("smol tcp listener added for src: {:?}", entry.src());
             }
-        } else if !self.addr_conn_map.contains_key(&src) && !self.syn_map.contains_key(&src) {
-            // if not in syn map and addr conn map, may forwarding n2n packet
-            return None;
         }
 
         let mut ip_packet = MutableIpv4Packet::new(payload_bytes).unwrap();
@@ -973,6 +1150,7 @@ impl<C: NatDstConnector> TcpProxy<C> {
         let source = ip_packet.get_source();
 
         let mut tcp_packet = MutableTcpPacket::new(ip_packet.payload_mut()).unwrap();
+        tcp_packet.set_source(entry.translated_src.port());
         tcp_packet.set_destination(self.get_local_port());
 
         Self::update_tcp_packet_checksum(&mut tcp_packet, &source, &ipv4_addr);
@@ -981,18 +1159,21 @@ impl<C: NatDstConnector> TcpProxy<C> {
 
         tracing::trace!(?source, ?ipv4_addr, ?packet, "tcp packet after modified");
 
-        Some(())
+        TcpProxyPacketAction::Handled { new_syn }
     }
 
-    pub fn is_tcp_proxy_connection(&self, src: SocketAddr) -> bool {
-        self.syn_map.contains_key(&src) || self.addr_conn_map.contains_key(&src)
+    pub fn is_tcp_proxy_flow(&self, src: SocketAddr, mapped_dst: SocketAddr) -> bool {
+        self.flow_map
+            .contains_key(&TcpNatFlowKey { src, mapped_dst })
     }
 
     pub fn list_proxy_entries(&self) -> Vec<TcpProxyEntry> {
         let mut entries: Vec<TcpProxyEntry> = Vec::new();
         let transport_type = self.connector.transport_type();
-        for entry in self.syn_map.iter() {
-            entries.push(entry.value().as_ref().parse_as_pb(transport_type));
+        for entry in self.flow_map.iter() {
+            if entry.value().state.load() == NatDstEntryState::SynReceived {
+                entries.push(entry.value().as_ref().parse_as_pb(transport_type));
+            }
         }
         for entry in self.conn_map.iter() {
             entries.push(entry.value().as_ref().parse_as_pb(transport_type));
@@ -1002,6 +1183,19 @@ impl<C: NatDstConnector> TcpProxy<C> {
 
     pub fn get_transport_type(&self) -> TcpProxyEntryTransportType {
         self.connector.transport_type()
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        for entry in self.flow_map.iter() {
+            entry.state.store(NatDstEntryState::Closed);
+        }
+        for entry in self.conn_map.iter() {
+            entry.state.store(NatDstEntryState::Closed);
+        }
+        self.flow_map.clear();
+        self.translated_src_map.clear();
+        self.conn_map.clear();
     }
 }
 
@@ -1031,5 +1225,615 @@ impl<C: NatDstConnector> TcpProxyRpcService<C> {
         Self {
             tcp_proxy: Arc::downgrade(&tcp_proxy),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::global_ctx::tests::get_mock_global_ctx;
+    use crate::peers::peer_manager::{RouteAlgoType, create_packet_recv_chan};
+    use pnet::packet::tcp::TcpFlags;
+    use tokio::io::AsyncReadExt;
+
+    async fn tcp_proxy() -> Arc<TcpProxy<NatDstTcpConnector>> {
+        let global_ctx = get_mock_global_ctx();
+        global_ctx.set_ipv4(Some("10.144.144.204/24".parse().unwrap()));
+        global_ctx
+            .config
+            .add_proxy_cidr(
+                "127.0.0.0/24".parse().unwrap(),
+                Some("10.10.10.0/24".parse().unwrap()),
+            )
+            .unwrap();
+        let (tx, _rx) = create_packet_recv_chan();
+        let peer_mgr = Arc::new(PeerManager::new(
+            RouteAlgoType::None,
+            global_ctx.clone(),
+            tx,
+        ));
+        let proxy = TcpProxy::new(peer_mgr, NatDstTcpConnector);
+        proxy.local_port.store(8899, Ordering::Relaxed);
+        crate::tunnel::common::tests::wait_for_condition(
+            || async { !proxy.cidr_set.is_empty() },
+            Duration::from_secs(1),
+        )
+        .await;
+        proxy
+    }
+
+    fn build_tcp_packet(
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        syn: bool,
+        ack: bool,
+    ) -> ZCPacket {
+        let mut buf = vec![0u8; 40];
+        {
+            let mut ipv4 = MutableIpv4Packet::new(&mut buf[..]).unwrap();
+            ipv4.set_version(4);
+            ipv4.set_header_length(5);
+            ipv4.set_total_length(40);
+            ipv4.set_ttl(64);
+            ipv4.set_next_level_protocol(IpNextHeaderProtocols::Tcp);
+            ipv4.set_source(*src.ip());
+            ipv4.set_destination(*dst.ip());
+            {
+                let mut tcp = MutableTcpPacket::new(ipv4.payload_mut()).unwrap();
+                tcp.set_source(src.port());
+                tcp.set_destination(dst.port());
+                tcp.set_data_offset(5);
+                let mut flags = 0;
+                if syn {
+                    flags |= TcpFlags::SYN;
+                }
+                if ack {
+                    flags |= TcpFlags::ACK;
+                }
+                tcp.set_flags(flags);
+                tcp.set_window(65535);
+                let csum = ipv4_checksum(&tcp.to_immutable(), src.ip(), dst.ip());
+                tcp.set_checksum(csum);
+            }
+            let ip_csum = pnet::packet::ipv4::checksum(&ipv4.to_immutable());
+            ipv4.set_checksum(ip_csum);
+        }
+        let mut zc = ZCPacket::new_with_payload(&buf);
+        zc.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        zc
+    }
+
+    fn packet_src(packet: &ZCPacket) -> SocketAddrV4 {
+        let ipv4 = Ipv4Packet::new(packet.payload()).unwrap();
+        let tcp = TcpPacket::new(ipv4.payload()).unwrap();
+        SocketAddrV4::new(ipv4.get_source(), tcp.get_source())
+    }
+
+    #[tokio::test]
+    async fn peer_syn_creates_entry_and_rewrites_to_local_stack() {
+        let proxy = tcp_proxy().await;
+        let src = "10.144.144.206:50000".parse().unwrap();
+        let mapped_dst = "10.10.10.42:80".parse().unwrap();
+        let mut request = build_tcp_packet(src, mapped_dst, true, false);
+
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut request).await,
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let translated_src = packet_src(&request);
+        assert_ne!(translated_src.port(), src.port());
+
+        let ipv4 = Ipv4Packet::new(request.payload()).unwrap();
+        assert_eq!(
+            ipv4.get_destination(),
+            "10.144.144.204".parse::<Ipv4Addr>().unwrap()
+        );
+        let tcp = TcpPacket::new(ipv4.payload()).unwrap();
+        assert_eq!(tcp.get_destination(), 8899);
+
+        let entry = TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            &proxy.conn_map,
+            SocketAddr::V4(translated_src),
+        )
+        .unwrap();
+        assert_eq!(entry.state.load(), NatDstEntryState::ConnectingDst);
+
+        let local = "10.144.144.204:8899".parse().unwrap();
+        let mut response = build_tcp_packet(local, translated_src, false, true);
+        assert!(proxy.try_process_packet_from_nic(&mut response).await);
+
+        assert!(response.peer_manager_header().unwrap().is_no_proxy());
+        let ipv4 = Ipv4Packet::new(response.payload()).unwrap();
+        assert_eq!(ipv4.get_source(), *mapped_dst.ip());
+        assert_eq!(ipv4.get_destination(), *src.ip());
+        let tcp = TcpPacket::new(ipv4.payload()).unwrap();
+        assert_eq!(tcp.get_source(), mapped_dst.port());
+        assert_eq!(tcp.get_destination(), src.port());
+
+        TcpProxy::<NatDstTcpConnector>::remove_entry_from_all_conn_map(
+            proxy.flow_map.clone(),
+            proxy.conn_map.clone(),
+            proxy.translated_src_map.clone(),
+            entry,
+        );
+        assert!(!proxy.is_tcp_proxy_flow(SocketAddr::V4(src), SocketAddr::V4(mapped_dst)));
+        assert!(
+            proxy
+                .translated_src_map
+                .get(&SocketAddr::V4(translated_src))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn same_source_port_to_mapped_and_real_destinations_stay_distinct() {
+        let proxy = tcp_proxy().await;
+        let mut flags = proxy.global_ctx.get_flags();
+        flags.enable_exit_node = true;
+        proxy.global_ctx.set_flags(flags);
+
+        let src = "10.144.144.206:50000".parse().unwrap();
+        let mapped_dst = "10.10.10.42:80".parse().unwrap();
+        let real_dst = "127.0.0.42:80".parse().unwrap();
+
+        let mut mapped_request = build_tcp_packet(src, mapped_dst, true, false);
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut mapped_request).await,
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let mapped_translated_src = packet_src(&mapped_request);
+        TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            &proxy.conn_map,
+            SocketAddr::V4(mapped_translated_src),
+        )
+        .unwrap();
+
+        let mut real_request = build_tcp_packet(src, real_dst, true, false);
+        real_request
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_exit_node(true);
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut real_request).await,
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let real_translated_src = packet_src(&real_request);
+        TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            &proxy.conn_map,
+            SocketAddr::V4(real_translated_src),
+        )
+        .unwrap();
+
+        assert_ne!(mapped_translated_src, real_translated_src);
+
+        let local = "10.144.144.204:8899".parse().unwrap();
+        for (translated_src, expected_source) in [
+            (mapped_translated_src, mapped_dst),
+            (real_translated_src, real_dst),
+        ] {
+            let mut response = build_tcp_packet(local, translated_src, false, true);
+            assert!(proxy.try_process_packet_from_nic(&mut response).await);
+
+            let ipv4 = Ipv4Packet::new(response.payload()).unwrap();
+            assert_eq!(ipv4.get_source(), *expected_source.ip());
+            assert_eq!(ipv4.get_destination(), *src.ip());
+            let tcp = TcpPacket::new(ipv4.payload()).unwrap();
+            assert_eq!(tcp.get_source(), expected_source.port());
+            assert_eq!(tcp.get_destination(), src.port());
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_discards_accepted_entries_before_restart() {
+        let proxy = tcp_proxy().await;
+        let src = "10.144.144.206:50000".parse().unwrap();
+        let mapped_dst = "10.10.10.42:80".parse().unwrap();
+        let mut request = build_tcp_packet(src, mapped_dst, true, false);
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut request).await,
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let old_entry = TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            &proxy.conn_map,
+            SocketAddr::V4(packet_src(&request)),
+        )
+        .unwrap();
+
+        proxy.clear();
+
+        assert_eq!(old_entry.state.load(), NatDstEntryState::Closed);
+        assert!(proxy.flow_map.is_empty());
+        assert!(proxy.translated_src_map.is_empty());
+        assert!(proxy.conn_map.is_empty());
+
+        let mut retry = build_tcp_packet(src, mapped_dst, true, false);
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut retry).await,
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let new_entry = TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            &proxy.conn_map,
+            SocketAddr::V4(packet_src(&retry)),
+        )
+        .unwrap();
+        assert_ne!(old_entry.id, new_entry.id);
+    }
+
+    #[tokio::test]
+    async fn retransmitted_syn_keeps_the_pending_and_accepted_mapping() {
+        let proxy = tcp_proxy().await;
+        let src = "10.144.144.206:50000".parse().unwrap();
+        let dst = "10.10.10.42:80".parse().unwrap();
+        let mut first = build_tcp_packet(src, dst, true, false);
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut first).await,
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let translated_src = SocketAddr::V4(packet_src(&first));
+
+        for accepted in [false, true] {
+            if accepted {
+                TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+                    &proxy.flow_map,
+                    &proxy.translated_src_map,
+                    &proxy.conn_map,
+                    translated_src,
+                )
+                .unwrap();
+                TcpProxy::<NatDstTcpConnector>::cleanup_expired_syn_in(
+                    &proxy.flow_map,
+                    &proxy.translated_src_map,
+                    Duration::ZERO,
+                );
+            }
+            let mut retry = build_tcp_packet(src, dst, true, false);
+            assert_eq!(
+                proxy.try_handle_peer_packet(&mut retry).await,
+                TcpProxyPacketAction::Handled { new_syn: false }
+            );
+            assert_eq!(SocketAddr::V4(packet_src(&retry)), translated_src);
+            assert_eq!(proxy.flow_map.len(), 1);
+            assert_eq!(proxy.translated_src_map.len(), 1);
+            assert_eq!(proxy.list_proxy_entries().len(), 1);
+        }
+        assert!(
+            TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+                &proxy.flow_map,
+                &proxy.translated_src_map,
+                &proxy.conn_map,
+                translated_src,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_closing_connection_preserves_replacement_flow() {
+        for state in [
+            NatDstEntryState::ClosingSrc,
+            NatDstEntryState::ClosingDst,
+            NatDstEntryState::Closed,
+        ] {
+            let proxy = tcp_proxy().await;
+            let flow = TcpNatFlowKey {
+                src: "10.144.144.206:50000".parse().unwrap(),
+                mapped_dst: "10.10.10.42:80".parse().unwrap(),
+            };
+            let real_dst = "127.0.0.42:80".parse().unwrap();
+            let (old, _) = proxy.entry_for_syn(flow, real_dst).unwrap();
+            TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+                &proxy.flow_map,
+                &proxy.translated_src_map,
+                &proxy.conn_map,
+                old.translated_src,
+            )
+            .unwrap();
+            old.state.store(state);
+            let (replacement, new_syn) = proxy.entry_for_syn(flow, real_dst).unwrap();
+            assert!(new_syn);
+            assert_ne!(old.translated_src, replacement.translated_src);
+            assert_eq!(proxy.translated_src_map.len(), 2);
+
+            TcpProxy::<NatDstTcpConnector>::remove_entry_from_all_conn_map(
+                proxy.flow_map.clone(),
+                proxy.conn_map.clone(),
+                proxy.translated_src_map.clone(),
+                old.clone(),
+            );
+            assert!(proxy.is_tcp_proxy_flow(flow.src, flow.mapped_dst));
+            assert!(!proxy.translated_src_map.contains_key(&old.translated_src));
+            assert_eq!(proxy.flow_map.get(&flow).unwrap().id, replacement.id);
+            assert_eq!(
+                TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+                    &proxy.flow_map,
+                    &proxy.translated_src_map,
+                    &proxy.conn_map,
+                    replacement.translated_src,
+                )
+                .unwrap()
+                .id,
+                replacement.id
+            );
+
+            let local = "10.144.144.204:8899".parse().unwrap();
+            let SocketAddr::V4(translated_src) = replacement.translated_src else {
+                unreachable!();
+            };
+            let mut response = build_tcp_packet(local, translated_src, false, true);
+            assert!(proxy.try_process_packet_from_nic(&mut response).await);
+            let ip = Ipv4Packet::new(response.payload()).unwrap();
+            let tcp = TcpPacket::new(ip.payload()).unwrap();
+            assert_eq!(SocketAddr::V4(packet_src(&response)), flow.mapped_dst);
+            assert_eq!(tcp.get_destination(), flow.src.port());
+            assert_eq!(ip.get_checksum(), pnet::packet::ipv4::checksum(&ip));
+            assert_eq!(
+                tcp.get_checksum(),
+                ipv4_checksum(&tcp, &ip.get_source(), &ip.get_destination())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_syn_releases_both_indices_without_removing_accepted_flow() {
+        let proxy = tcp_proxy().await;
+        let pending_flow = TcpNatFlowKey {
+            src: "10.144.144.206:50000".parse().unwrap(),
+            mapped_dst: "10.10.10.42:80".parse().unwrap(),
+        };
+        let accepted_flow = TcpNatFlowKey {
+            mapped_dst: "10.10.10.43:80".parse().unwrap(),
+            ..pending_flow
+        };
+        let real_dst = "127.0.0.42:80".parse().unwrap();
+        let (pending, _) = proxy.entry_for_syn(pending_flow, real_dst).unwrap();
+        let (accepted, _) = proxy.entry_for_syn(accepted_flow, real_dst).unwrap();
+        TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            &proxy.conn_map,
+            accepted.translated_src,
+        )
+        .unwrap();
+
+        TcpProxy::<NatDstTcpConnector>::cleanup_expired_syn_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            Duration::ZERO,
+        );
+
+        assert_eq!(pending.state.load(), NatDstEntryState::Closed);
+        assert!(
+            TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+                &proxy.flow_map,
+                &proxy.translated_src_map,
+                &proxy.conn_map,
+                pending.translated_src,
+            )
+            .is_none()
+        );
+        assert!(!proxy.is_tcp_proxy_flow(pending_flow.src, pending_flow.mapped_dst));
+        assert!(proxy.is_tcp_proxy_flow(accepted_flow.src, accepted_flow.mapped_dst));
+        assert_eq!(proxy.translated_src_map.len(), 1);
+        assert_eq!(proxy.conn_map.len(), 1);
+        assert_eq!(accepted.state.load(), NatDstEntryState::ConnectingDst);
+    }
+
+    #[tokio::test]
+    async fn translated_port_wrap_skips_live_ports_and_listener() {
+        let proxy = tcp_proxy().await;
+        let flow = TcpNatFlowKey {
+            src: "10.144.144.206:50000".parse().unwrap(),
+            mapped_dst: "10.10.10.42:80".parse().unwrap(),
+        };
+        let real_dst = "127.0.0.42:80".parse().unwrap();
+        proxy
+            .next_translated_port
+            .store(u16::MAX, Ordering::Relaxed);
+        let last = proxy.allocate_entry(flow, real_dst).unwrap();
+        let first = proxy.allocate_entry(flow, real_dst).unwrap();
+        assert_eq!(last.translated_src.port(), u16::MAX);
+        assert_eq!(first.translated_src.port(), 1);
+
+        proxy
+            .next_translated_port
+            .store(u16::MAX, Ordering::Relaxed);
+        let next = proxy.allocate_entry(flow, real_dst).unwrap();
+        assert_eq!(next.translated_src.port(), 2);
+        assert_eq!(
+            proxy
+                .translated_src_map
+                .get(&last.translated_src)
+                .unwrap()
+                .id,
+            last.id
+        );
+        assert_eq!(
+            proxy
+                .translated_src_map
+                .get(&first.translated_src)
+                .unwrap()
+                .id,
+            first.id
+        );
+
+        proxy.next_translated_port.store(8899, Ordering::Relaxed);
+        let after_listener = proxy.allocate_entry(flow, real_dst).unwrap();
+        assert_eq!(after_listener.translated_src.port(), 8900);
+    }
+
+    #[tokio::test]
+    async fn exhausted_translated_ports_are_isolated_and_reusable_after_cleanup() {
+        let proxy = tcp_proxy().await;
+        let src_ip = "10.144.144.206".parse().unwrap();
+        let dst = "10.10.10.42:80".parse().unwrap();
+        let real_dst = "127.0.0.42:80".parse().unwrap();
+        for port in 1..u16::MAX {
+            let flow = TcpNatFlowKey {
+                src: SocketAddr::V4(SocketAddrV4::new(src_ip, port)),
+                mapped_dst: SocketAddr::V4(dst),
+            };
+            assert!(proxy.entry_for_syn(flow, real_dst).is_some());
+        }
+        assert_eq!(proxy.translated_src_map.len(), usize::from(u16::MAX) - 1);
+        let src = SocketAddrV4::new(src_ip, u16::MAX);
+        let mut exhausted = build_tcp_packet(src, dst, true, false);
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut exhausted).await,
+            TcpProxyPacketAction::Drop
+        );
+        assert!(!proxy.is_tcp_proxy_flow(SocketAddr::V4(src), SocketAddr::V4(dst)));
+
+        let other_flow = TcpNatFlowKey {
+            src: "10.144.144.207:50000".parse().unwrap(),
+            mapped_dst: SocketAddr::V4(dst),
+        };
+        assert!(proxy.entry_for_syn(other_flow, real_dst).is_some());
+
+        let released_addr = SocketAddr::V4(SocketAddrV4::new(src_ip, 1));
+        let released = TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+            &proxy.flow_map,
+            &proxy.translated_src_map,
+            &proxy.conn_map,
+            released_addr,
+        )
+        .unwrap();
+        released.state.store(NatDstEntryState::Closed);
+        TcpProxy::<NatDstTcpConnector>::remove_entry_from_all_conn_map(
+            proxy.flow_map.clone(),
+            proxy.conn_map.clone(),
+            proxy.translated_src_map.clone(),
+            released,
+        );
+        let mut retry = build_tcp_packet(src, dst, true, false);
+        assert_eq!(
+            proxy.try_handle_peer_packet(&mut retry).await,
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        assert_eq!(SocketAddr::V4(packet_src(&retry)), released_addr);
+        assert!(
+            TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+                &proxy.flow_map,
+                &proxy.translated_src_map,
+                &proxy.conn_map,
+                released_addr,
+            )
+            .is_some()
+        );
+
+        proxy.clear();
+        assert!(proxy.flow_map.is_empty());
+        assert!(proxy.translated_src_map.is_empty());
+        assert!(proxy.conn_map.is_empty());
+        assert!(proxy.entry_for_syn(other_flow, real_dst).is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_syns_share_one_mapping_and_only_one_accept() {
+        let proxy = tcp_proxy().await;
+        let barrier = std::sync::Barrier::new(8);
+        let flow = TcpNatFlowKey {
+            src: "10.144.144.206:50000".parse().unwrap(),
+            mapped_dst: "10.10.10.42:80".parse().unwrap(),
+        };
+        let results = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let (entry, new_syn) = proxy.entry_for_syn(flow, flow.mapped_dst).unwrap();
+                        let accepted = TcpProxy::<NatDstTcpConnector>::accept_connection_in(
+                            &proxy.flow_map,
+                            &proxy.translated_src_map,
+                            &proxy.conn_map,
+                            entry.translated_src,
+                        )
+                        .is_some();
+                        (entry.id, new_syn, accepted)
+                    })
+                })
+                .collect();
+            tasks
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(results.iter().all(|result| result.0 == results[0].0));
+        assert_eq!(results.iter().filter(|result| result.1).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.2).count(), 1);
+        assert_eq!(proxy.flow_map.len(), 1);
+        assert_eq!(proxy.translated_src_map.len(), 1);
+        assert_eq!(proxy.conn_map.len(), 1);
+    }
+
+    async fn response_after_half_close(source_closes_first: bool, request_size: usize) {
+        let (mut client, mut src) = tokio::io::duplex(64);
+        let (mut dst, mut server) = tokio::io::duplex(64);
+        let request = vec![0x35; request_size];
+        let response = vec![0xa7; 64 * 1024];
+        let relay = async {
+            if source_closes_first {
+                copy_bidirectional(&mut src, &mut dst).await
+            } else {
+                copy_bidirectional(&mut dst, &mut src).await
+            }
+            .unwrap();
+        };
+        let requester = async {
+            client.write_all(&request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, response);
+        };
+        let responder = async {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            server.write_all(&response).await.unwrap();
+            server.shutdown().await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(relay, requester, responder);
+        })
+        .await
+        .expect("half-closed relay did not finish");
+    }
+
+    #[tokio::test]
+    async fn source_half_close_preserves_response() {
+        for request_size in [0, 32 * 1024] {
+            response_after_half_close(true, request_size).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn destination_half_close_preserves_response() {
+        for request_size in [0, 32 * 1024] {
+            response_after_half_close(false, request_size).await;
+        }
+    }
+
+    #[cfg(all(feature = "kcp", feature = "quic"))]
+    #[test]
+    fn smoltcp_listener_ports_are_unique_per_proxy_mode() {
+        use crate::gateway::{kcp_proxy::NatDstKcpConnector, quic_proxy::NatDstQuicConnector};
+        use std::collections::HashSet;
+
+        let ports = HashSet::from([
+            NatDstTcpConnector::smoltcp_listener_port(),
+            NatDstKcpConnector::smoltcp_listener_port(),
+            NatDstQuicConnector::smoltcp_listener_port(),
+        ]);
+        assert_eq!(ports.len(), 3);
     }
 }

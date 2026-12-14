@@ -427,6 +427,11 @@ impl NatDstConnector for NatDstQuicConnector {
     fn transport_type(&self) -> TcpProxyEntryTransportType {
         TcpProxyEntryTransportType::Quic
     }
+
+    #[inline]
+    fn smoltcp_listener_port() -> u16 {
+        8901
+    }
 }
 
 #[derive(Clone)]

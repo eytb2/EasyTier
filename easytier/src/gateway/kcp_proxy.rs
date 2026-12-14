@@ -186,6 +186,10 @@ impl NatDstConnector for NatDstKcpConnector {
     fn transport_type(&self) -> TcpProxyEntryTransportType {
         TcpProxyEntryTransportType::Kcp
     }
+
+    fn smoltcp_listener_port() -> u16 {
+        8900
+    }
 }
 
 #[derive(Clone)]
