@@ -17,6 +17,7 @@ pub struct StorageToken {
 struct ClientInfo {
     storage_token: StorageToken,
     report_time: i64,
+    session_epoch: u64,
 }
 
 #[derive(Debug)]
@@ -45,17 +46,28 @@ impl Storage {
         }))
     }
 
-    fn remove_client_info_map(map: &DashMap<uuid::Uuid, ClientInfo>, stoken: &StorageToken) {
+    fn remove_client_info_map(
+        map: &DashMap<uuid::Uuid, ClientInfo>,
+        stoken: &StorageToken,
+        session_epoch: u64,
+    ) -> bool {
         map.remove_if(&stoken.machine_id, |_, v| {
             v.storage_token.client_url == stoken.client_url
                 && v.storage_token.user_id == stoken.user_id
-        });
+                && v.session_epoch == session_epoch
+        })
+        .is_some()
     }
 
     fn update_client_info_map(map: &DashMap<uuid::Uuid, ClientInfo>, client_info: &ClientInfo) {
         map.entry(client_info.storage_token.machine_id)
             .and_modify(|e| {
-                if e.report_time < client_info.report_time {
+                let should_replace = if e.session_epoch != client_info.session_epoch {
+                    e.session_epoch < client_info.session_epoch
+                } else {
+                    e.report_time < client_info.report_time
+                };
+                if should_replace {
                     assert_eq!(
                         e.storage_token.machine_id,
                         client_info.storage_token.machine_id
@@ -67,22 +79,38 @@ impl Storage {
     }
 
     pub fn update_client(&self, stoken: StorageToken, report_time: i64) {
+        self.update_session_client(stoken, report_time, 0);
+    }
+
+    pub(super) fn update_session_client(
+        &self,
+        stoken: StorageToken,
+        report_time: i64,
+        session_epoch: u64,
+    ) {
         let inner = self.0.user_clients_map.entry(stoken.user_id).or_default();
 
         let client_info = ClientInfo {
             storage_token: stoken.clone(),
             report_time,
+            session_epoch,
         };
         Self::update_client_info_map(&inner, &client_info);
     }
 
     pub fn remove_client(&self, stoken: &StorageToken) {
+        self.remove_session_client(stoken, 0);
+    }
+
+    pub(super) fn remove_session_client(&self, stoken: &StorageToken, session_epoch: u64) -> bool {
+        let mut removed = false;
         self.0
             .user_clients_map
             .remove_if(&stoken.user_id, |_, set| {
-                Self::remove_client_info_map(set, stoken);
+                removed = Self::remove_client_info_map(set, stoken, session_epoch);
                 set.is_empty()
             });
+        removed
     }
 
     pub fn weak_ref(&self) -> WeakRefStorage {
@@ -209,5 +237,30 @@ mod tests {
         assert_eq!(user2_sessions[0].user_id, 2);
 
         assert!(storage.list_user_client_tokens(999).is_empty());
+    }
+
+    #[tokio::test]
+    async fn newer_session_epoch_owns_route_until_it_is_removed() {
+        let storage = Storage::new(Db::memory_db().await);
+        let machine_id = uuid::Uuid::new_v4();
+        let old = make_storage_token(1, machine_id, "tcp://127.0.0.1:1001");
+        let current = make_storage_token(1, machine_id, "tcp://127.0.0.1:1002");
+
+        storage.update_session_client(old.clone(), 20, 1);
+        storage.update_session_client(current.clone(), 20, 2);
+        storage.update_session_client(old.clone(), 30, 1);
+
+        assert_eq!(
+            storage.get_client_url_by_machine_id(1, &machine_id),
+            Some(current.client_url.clone())
+        );
+
+        assert!(!storage.remove_session_client(&old, 1));
+        assert_eq!(
+            storage.get_client_url_by_machine_id(1, &machine_id),
+            Some(current.client_url.clone())
+        );
+        assert!(storage.remove_session_client(&current, 2));
+        assert_eq!(storage.get_client_url_by_machine_id(1, &machine_id), None);
     }
 }

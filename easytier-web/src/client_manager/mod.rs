@@ -3,7 +3,7 @@ pub mod storage;
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use dashmap::DashMap;
@@ -57,6 +57,7 @@ pub struct ClientManager {
     tasks: JoinSet<()>,
 
     listeners_cnt: Arc<AtomicU32>,
+    next_session_epoch: Arc<AtomicU64>,
 
     client_sessions: Arc<DashMap<url::Url, Arc<Session>>>,
     storage: Storage,
@@ -87,6 +88,7 @@ impl ClientManager {
             tasks,
 
             listeners_cnt: Arc::new(AtomicU32::new(0)),
+            next_session_epoch: Arc::new(AtomicU64::new(0)),
 
             client_sessions,
             storage: Storage::new(db),
@@ -107,6 +109,7 @@ impl ClientManager {
         let sessions = self.client_sessions.clone();
         let storage = self.storage.weak_ref();
         let listeners_cnt = self.listeners_cnt.clone();
+        let next_session_epoch = self.next_session_epoch.clone();
         let geoip_db = self.geoip_db.clone();
         let feature_flags = self.feature_flags.clone();
         let webhook_config = self.webhook_config.clone();
@@ -154,10 +157,13 @@ impl ClientManager {
                         location,
                         feature_flags.clone(),
                         webhook_config.clone(),
+                        next_session_epoch.fetch_add(1, Ordering::Relaxed) + 1,
                     );
                     session.data().write().await.binding = binding;
                     session.serve(tunnel).await;
-                    sessions.insert(client_url, Arc::new(session));
+                    let session = Arc::new(session);
+                    sessions.insert(client_url, session.clone());
+                    session.mark_route_ready();
                 }
             }
             listeners_cnt.fetch_sub(1, Ordering::Relaxed);
@@ -580,5 +586,99 @@ mod tests {
         second_accept.notify_one();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn connected_webhook_observes_a_routable_current_session() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        #[derive(Clone)]
+        struct WebhookState {
+            connected_count: Arc<AtomicUsize>,
+            allow_connected: Arc<AtomicBool>,
+        }
+
+        async fn validate_token() -> Json<serde_json::Value> {
+            Json(serde_json::json!({
+                "valid": true,
+                "managed_network_configs": [],
+                "config_revision": "",
+            }))
+        }
+
+        async fn node_connected(State(state): State<WebhookState>) -> Json<serde_json::Value> {
+            state.connected_count.fetch_add(1, Ordering::AcqRel);
+            while !state.allow_connected.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Json(serde_json::json!({}))
+        }
+
+        async fn webhook_ack() -> Json<serde_json::Value> {
+            Json(serde_json::json!({}))
+        }
+
+        let state = WebhookState {
+            connected_count: Arc::new(AtomicUsize::new(0)),
+            allow_connected: Arc::new(AtomicBool::new(false)),
+        };
+        let app = Router::new()
+            .route("/validate-token", post(validate_token))
+            .route("/webhook/node-connected", post(node_connected))
+            .route("/webhook/node-disconnected", post(webhook_ack))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let webhook_server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let webhook_config = Arc::new(crate::webhook::WebhookConfig::new(
+            Some(format!("http://{addr}")),
+            None,
+            None,
+            None,
+            None,
+        ));
+        let mut mgr = ClientManager::new(
+            Db::memory_db().await,
+            None,
+            Arc::new(FeatureFlags::default()),
+            webhook_config,
+        );
+        let url = mgr
+            .add_listener(UdpTunnelListener::new("udp://127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let machine_id = uuid::Uuid::new_v4();
+        let _client = WebClient::new(
+            UdpTunnelConnector::new(url),
+            "test-token",
+            machine_id,
+            "test-host",
+            false,
+            Arc::new(NetworkInstanceManager::new()),
+            None,
+        );
+
+        wait_for_condition(
+            || async { state.connected_count.load(Ordering::Acquire) == 1 },
+            Duration::from_secs(12),
+        )
+        .await;
+        let user_id = mgr
+            .db()
+            .get_user_id_by_token("test-token")
+            .await
+            .unwrap()
+            .unwrap();
+        let session = mgr
+            .get_session_by_machine_id(user_id, &machine_id)
+            .expect("connected target must already resolve to a session");
+        assert!(session.is_running());
+
+        state.allow_connected.store(true, Ordering::Release);
+        webhook_server.abort();
     }
 }

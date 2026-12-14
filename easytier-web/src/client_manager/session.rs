@@ -20,7 +20,7 @@ use easytier::{
     rpc_service::remote_client::{ListNetworkProps, PersistentConfig as _, Storage as _},
     tunnel::Tunnel,
 };
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::storage::{Storage, StorageToken, WeakRefStorage};
@@ -88,6 +88,8 @@ pub struct SessionData {
 
     storage_token: Option<StorageToken>,
     binding_version: Option<u64>,
+    session_epoch: u64,
+    route_ready_rx: watch::Receiver<bool>,
     applied_config_revision: Option<String>,
     notifier: broadcast::Sender<HeartbeatRequest>,
     req: Option<HeartbeatRequest>,
@@ -101,6 +103,8 @@ impl SessionData {
         location: Option<Location>,
         feature_flags: Arc<FeatureFlags>,
         webhook_config: SharedWebhookConfig,
+        session_epoch: u64,
+        route_ready_rx: watch::Receiver<bool>,
     ) -> Self {
         let (tx, _rx1) = broadcast::channel(2);
 
@@ -112,6 +116,8 @@ impl SessionData {
             client_url,
             storage_token: None,
             binding_version: None,
+            session_epoch,
+            route_ready_rx,
             applied_config_revision: None,
             notifier: tx,
             req: None,
@@ -136,10 +142,9 @@ impl Drop for SessionData {
     fn drop(&mut self) {
         if let Ok(storage) = Storage::try_from(self.storage.clone())
             && let Some(token) = self.storage_token.as_ref()
+            && storage.remove_session_client(token, self.session_epoch)
         {
-            storage.remove_client(token);
-
-            // Notify the webhook receiver when a node disconnects.
+            // Notify the webhook receiver only when this session still owned the route.
             if self.webhook_config.is_enabled() {
                 let webhook = self.webhook_config.clone();
                 let machine_id = token.machine_id.to_string();
@@ -415,7 +420,12 @@ impl SessionRpcService {
         {
             return Err(anyhow::anyhow!("Web session identity changed").into());
         }
-        if data.req.replace(req.clone()).is_none() {
+        let Ok(report_time) = chrono::DateTime::<chrono::Local>::from_str(&req.report_time) else {
+            tracing::error!("Failed to parse report time: {:?}", req.report_time);
+            return Ok(HeartbeatResponse::default());
+        };
+        let is_first_heartbeat = data.req.replace(req.clone()).is_none();
+        if is_first_heartbeat {
             assert!(data.storage_token.is_none());
             data.storage_token = Some(StorageToken {
                 token: req.user_token.clone(),
@@ -424,36 +434,31 @@ impl SessionRpcService {
                 user_id,
             });
             data.binding_version = binding_version;
-
-            // Notify the webhook receiver on the first successful heartbeat.
-            if data.webhook_config.is_enabled() {
-                let webhook = data.webhook_config.clone();
-                let connect_req = crate::webhook::NodeConnectedRequest {
-                    machine_id: machine_id.to_string(),
-                    token: req.user_token.clone(),
-                    user_id: Some(user_id),
-                    hostname: req.hostname.clone(),
-                    version: req.easytier_version.clone(),
-                    os_type: req.device_os.as_ref().map(|info| info.os_type.clone()),
-                    os_version: req.device_os.as_ref().map(|info| info.version.clone()),
-                    os_distribution: req.device_os.as_ref().map(|info| info.distribution.clone()),
-                    web_instance_id: webhook.web_instance_id.clone(),
-                    binding_version,
-                };
-                tokio::spawn(async move {
-                    webhook.notify_node_connected(&connect_req).await;
-                });
-            }
         }
 
-        let Ok(report_time) = chrono::DateTime::<chrono::Local>::from_str(&req.report_time) else {
-            tracing::error!("Failed to parse report time: {:?}", req.report_time);
-            return Ok(HeartbeatResponse::default());
-        };
-        storage.update_client(
-            data.storage_token.as_ref().unwrap().clone(),
-            report_time.timestamp(),
-        );
+        let storage_token = data.storage_token.as_ref().unwrap().clone();
+        storage.update_session_client(storage_token, report_time.timestamp(), data.session_epoch);
+
+        if is_first_heartbeat && data.webhook_config.is_enabled() {
+            let webhook = data.webhook_config.clone();
+            let mut route_ready = data.route_ready_rx.clone();
+            let connect_req = crate::webhook::NodeConnectedRequest {
+                machine_id: machine_id.to_string(),
+                token: req.user_token.clone(),
+                user_id: Some(user_id),
+                hostname: req.hostname.clone(),
+                version: req.easytier_version.clone(),
+                os_type: req.device_os.as_ref().map(|info| info.os_type.clone()),
+                os_version: req.device_os.as_ref().map(|info| info.version.clone()),
+                os_distribution: req.device_os.as_ref().map(|info| info.distribution.clone()),
+                web_instance_id: webhook.web_instance_id.clone(),
+                binding_version,
+            };
+            tokio::spawn(async move {
+                let _ = route_ready.wait_for(|ready| *ready).await;
+                webhook.notify_node_connected(&connect_req).await;
+            });
+        }
 
         let mut report = req.mqtt.clone();
         if let Some(r) = &mut report {
@@ -509,6 +514,7 @@ pub struct Session {
     data: SharedSessionData,
 
     run_network_on_start_task: Option<AbortOnDropHandle<()>>,
+    route_ready_tx: watch::Sender<bool>,
 }
 
 impl Debug for Session {
@@ -526,9 +532,18 @@ impl Session {
         location: Option<Location>,
         feature_flags: Arc<FeatureFlags>,
         webhook_config: SharedWebhookConfig,
+        session_epoch: u64,
     ) -> Self {
-        let session_data =
-            SessionData::new(storage, client_url, location, feature_flags, webhook_config);
+        let (route_ready_tx, route_ready_rx) = watch::channel(false);
+        let session_data = SessionData::new(
+            storage,
+            client_url,
+            location,
+            feature_flags,
+            webhook_config,
+            session_epoch,
+            route_ready_rx,
+        );
         let data = Arc::new(RwLock::new(session_data));
 
         let rpc_mgr =
@@ -543,7 +558,12 @@ impl Session {
             rpc_mgr,
             data,
             run_network_on_start_task: None,
+            route_ready_tx,
         }
+    }
+
+    pub fn mark_route_ready(&self) {
+        let _ = self.route_ready_tx.send(true);
     }
 
     pub async fn serve(&mut self, tunnel: Box<dyn Tunnel>) {
