@@ -521,6 +521,7 @@ impl PeerConn {
         &self,
         send_secret_digest: bool,
         metric_network_name: &str,
+        network_name_override: Option<String>,
     ) -> Result<(), Error> {
         let network = self.global_ctx.get_network_identity();
         let mut req = HandshakeRequest {
@@ -528,7 +529,7 @@ impl PeerConn {
             my_peer_id: self.my_peer_id,
             version: VERSION,
             features: Vec::new(),
-            network_name: network.network_name.clone(),
+            network_name: network_name_override.unwrap_or_else(|| network.network_name.clone()),
             ..Default::default()
         };
 
@@ -1079,7 +1080,20 @@ impl PeerConn {
         handshake_recved(self, &remote_network_name)?;
 
         let server_network_name = self.global_ctx.get_network_name();
-        let (role_hint, secret_proof_32) = if msg1_pb.a_network_name == server_network_name {
+        let name_matches = msg1_pb.a_network_name == server_network_name;
+        // Reply with our real name only to a peer that already declared it (the
+        // normal same-network join). Any other peer gets an echo of its own declared
+        // name instead: msg2 is sent before the secret proof in msg3 is verified, so
+        // it must not disclose ours.
+        // The "fg-" prefix keeps the echo from ever matching the peer's own name,
+        // which would trip the peer-side check that a matching name requires
+        // role_hint == 1.
+        let b_network_name_for_reply = if name_matches {
+            server_network_name.clone()
+        } else {
+            format!("fg-{}", msg1_pb.a_network_name)
+        };
+        let (role_hint, secret_proof_32) = if name_matches {
             (
                 1,
                 self.global_ctx
@@ -1107,7 +1121,7 @@ impl PeerConn {
 
         let b_conn_id = uuid::Uuid::new_v4();
         let msg2_pb = PeerConnNoiseMsg2Pb {
-            b_network_name: server_network_name,
+            b_network_name: b_network_name_for_reply,
             role_hint,
             action: match action {
                 PeerSessionAction::Join => PeerConnSessionActionPb::Join as i32,
@@ -1271,8 +1285,25 @@ impl PeerConn {
             self.is_client = Some(false);
 
             let send_digest = self.get_network_identity() == self.global_ctx.get_network_identity();
-            self.send_handshake(send_digest, &self.get_network_identity().network_name)
-                .await?;
+            // Same rule as the noise msg2 path: reply with the real name only to a
+            // peer that already declared it, echo from the peer's own name otherwise.
+            let my_name = self.global_ctx.get_network_identity().network_name;
+            let peer_name = self
+                .info
+                .as_ref()
+                .map(|i| i.network_name.clone())
+                .unwrap_or_default();
+            let reply_name = if peer_name == my_name {
+                None
+            } else {
+                Some(format!("fg-{}", peer_name))
+            };
+            self.send_handshake(
+                send_digest,
+                &self.get_network_identity().network_name,
+                reply_name,
+            )
+            .await?;
         } else {
             return Err(Error::WaitRespError(format!(
                 "unexpected packet type during handshake: {}",
@@ -1305,7 +1336,8 @@ impl PeerConn {
             self.is_client = Some(true);
         } else {
             let network = self.global_ctx.get_network_identity();
-            self.send_handshake(true, &network.network_name).await?;
+            self.send_handshake(true, &network.network_name, None)
+                .await?;
             tracing::info!("waiting for handshake request from server");
             let rsp = self.wait_handshake_loop().await?;
             tracing::info!("handshake response: {:?}", rsp);
@@ -1950,7 +1982,7 @@ pub mod tests {
             SecureAuthLevel::None as i32,
         );
 
-        assert_eq!(c_peer.get_conn_info().network_name, "shared".to_string());
+        assert_eq!(c_peer.get_conn_info().network_name, "fg-user".to_string());
         assert_eq!(s_peer.get_conn_info().network_name, "user".to_string());
     }
 
@@ -1995,7 +2027,7 @@ pub mod tests {
             SecureAuthLevel::EncryptedUnauthenticated as i32,
         );
 
-        assert_eq!(c_peer.get_conn_info().network_name, "shared".to_string());
+        assert_eq!(c_peer.get_conn_info().network_name, "fg-user".to_string());
         assert_eq!(s_peer.get_conn_info().network_name, "user".to_string());
     }
 
@@ -2560,5 +2592,66 @@ pub mod tests {
         // Server should reject the revoked credential
         assert!(s_ret.is_err(), "server should reject revoked credential");
         let _ = c_ret;
+    }
+
+    #[tokio::test]
+    async fn peer_conn_handshake_anonymizes_foreign_network_names() {
+        for (client_secure, server_secure) in [(false, false), (false, true), (true, true)] {
+            for (client_name, expected_reply) in
+                [("", "fg-"), ("foreign", "fg-foreign"), ("net", "net")]
+            {
+                let client_identity = if client_name == "net" {
+                    NetworkIdentity::new(client_name.to_owned(), "secret".to_owned())
+                } else {
+                    NetworkIdentity::new_credential(client_name.to_owned())
+                };
+                let client_ctx = get_mock_global_ctx_with_network(Some(client_identity));
+                let server_ctx = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
+                    "net".to_owned(),
+                    "secret".to_owned(),
+                )));
+                if client_secure {
+                    set_secure_mode_cfg(&client_ctx, true);
+                }
+                if server_secure {
+                    set_secure_mode_cfg(&server_ctx, true);
+                }
+
+                let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+                let mut client = PeerConn::new(
+                    1,
+                    client_ctx,
+                    client_tunnel,
+                    Arc::new(PeerSessionStore::new()),
+                );
+                let mut server = PeerConn::new(
+                    2,
+                    server_ctx,
+                    server_tunnel,
+                    Arc::new(PeerSessionStore::new()),
+                );
+                let (client_ret, server_ret) = timeout(Duration::from_secs(1), async {
+                    tokio::join!(
+                        client.do_handshake_as_client(),
+                        server.do_handshake_as_server()
+                    )
+                })
+                .await
+                .expect("memory tunnel handshake should complete");
+
+                client_ret.unwrap();
+                server_ret.unwrap();
+                assert_eq!(
+                    client.get_network_identity().network_name,
+                    expected_reply,
+                    "client_name={client_name:?}, client_secure={client_secure}, server_secure={server_secure}",
+                );
+                assert_eq!(server.get_network_identity().network_name, client_name);
+                assert_eq!(
+                    !client.get_conn_info().noise_remote_static_pubkey.is_empty(),
+                    client_secure,
+                );
+            }
+        }
     }
 }
