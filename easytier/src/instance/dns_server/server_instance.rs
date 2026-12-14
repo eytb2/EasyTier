@@ -483,6 +483,7 @@ impl RpcServerHook for MagicDnsServerInstanceData {
 }
 
 pub struct MagicDnsServerInstance {
+    ifcfg: IfConfiger,
     rpc_server: StandAloneServer<TcpTunnelListener>,
     pub(super) data: Arc<MagicDnsServerInstanceData>,
     peer_mgr: Arc<PeerManager>,
@@ -527,6 +528,7 @@ impl MagicDnsServerInstance {
         let mut dns_server = Server::new(dns_config);
         dns_server.run().await?;
 
+        let ifcfg = IfConfiger::default();
         if !tun_inet.contains(&fake_ip)
             && let Some(tun_dev_name) = &tun_dev
         {
@@ -535,7 +537,6 @@ impl MagicDnsServerInstance {
             } else {
                 None
             };
-            let ifcfg = IfConfiger {};
             ifcfg
                 .add_ipv4_route(tun_dev_name, fake_ip, 32, cost)
                 .await?;
@@ -573,6 +574,7 @@ impl MagicDnsServerInstance {
             .context("Failed to configure system")??;
 
         Ok(Self {
+            ifcfg,
             rpc_server,
             data,
             peer_mgr,
@@ -589,8 +591,7 @@ impl MagicDnsServerInstance {
             if !self.tun_inet.contains(&self.data.fake_ip)
                 && let Some(tun_dev_name) = &self.data.tun_dev
             {
-                let ifcfg = IfConfiger {};
-                let _ = ifcfg
+                let _ = self.ifcfg
                     .remove_ipv4_route(tun_dev_name, self.data.fake_ip, 32)
                     .await;
             }

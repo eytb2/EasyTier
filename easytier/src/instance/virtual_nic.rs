@@ -269,7 +269,7 @@ impl VirtualNic {
         Self {
             global_ctx,
             ifname: None,
-            ifcfg: Box::new(IfConfiger {}),
+            ifcfg: Box::new(IfConfiger::default()),
         }
     }
 
@@ -790,7 +790,7 @@ impl VirtualNic {
     }
 
     pub fn get_ifcfg(&self) -> impl IfConfiguerTrait + use<> {
-        IfConfiger {}
+        IfConfiger::default()
     }
 }
 

@@ -157,7 +157,11 @@ impl From<RouteMessage> for Route {
     }
 }
 
-pub struct NetlinkIfConfiger {}
+#[derive(Default)]
+pub struct NetlinkIfConfiger {
+    // Each route updater owns only entries acknowledged by its own exclusive adds.
+    owned_routes: parking_lot::Mutex<std::collections::BTreeSet<(u32, IpAddr, u8, u32)>>,
+}
 
 impl NetlinkIfConfiger {
     pub(crate) fn get_interface_index(name: &str) -> Result<u32, Error> {
@@ -415,6 +419,7 @@ impl NetlinkIfConfiger {
         Ok(ret_vec)
     }
 
+    #[cfg(test)]
     fn list_routes() -> Result<Vec<RouteMessage>, Error> {
         Self::list_route_messages(AddressFamily::Inet)
     }
@@ -423,11 +428,50 @@ impl NetlinkIfConfiger {
         Self::list_route_messages(AddressFamily::Inet6)
     }
 
+    fn add_owned_route(&self, message: RouteMessage) -> Result<(), Error> {
+        let route = Route::from(message.clone());
+        let ifidx = route.ifindex.context("route missing output interface")?;
+        let mut metric = route.metric.context("route missing metric")?;
+        // Linux normalizes an explicit IPv6 priority of zero to IP6_RT_PRIO_USER.
+        if route.destination.is_ipv6() && metric == 0 {
+            metric = 1024;
+        }
+        let mut owned = self.owned_routes.lock();
+        send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::NewRoute(message), false)?;
+        owned.insert((ifidx, route.destination, route.prefix, metric));
+        Ok(())
+    }
+
+    fn remove_owned_route(&self, name: &str, dst: IpAddr, prefix: u8) -> Result<(), Error> {
+        let ifidx = Self::get_interface_index(name)?;
+        let mut owned = self.owned_routes.lock();
+        let mut keys = owned.range((ifidx, dst, prefix, 0)..=(ifidx, dst, prefix, u32::MAX));
+        let Some(&key) = keys.next() else {
+            return Ok(());
+        };
+        if keys.next().is_some() {
+            return Err(anyhow::anyhow!("ambiguous EasyTier route metric").into());
+        }
+        let family = if dst.is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
+        let mut matches = Self::list_route_messages(family)?
+            .into_iter()
+            .filter(|msg| Self::is_easytier_route(msg, dst, prefix, ifidx, key.3));
+        if let Some(msg) = matches.next() {
+            if matches.next().is_some() {
+                return Err(anyhow::anyhow!("ambiguous EasyTier route").into());
+            }
+            send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
+        }
+        owned.remove(&key);
+        Ok(())
+    }
+
     fn is_easytier_route(
         msg: &RouteMessage,
         destination: IpAddr,
         cidr_prefix: u8,
         ifidx: u32,
+        metric: u32,
     ) -> bool {
         // RTA_TABLE overrides rtm_table, including for policy table IDs above 255.
         let table = msg.attributes.iter().find_map(|attr| match attr {
@@ -435,6 +479,10 @@ impl NetlinkIfConfiger {
             _ => None,
         });
         if msg.header.protocol != RouteProtocol::Static
+            || msg.header.kind != RouteType::Unicast
+            || msg.header.scope != RouteScope::Universe
+            || msg.header.source_prefix_length != 0
+            || msg.header.tos != 0
             || table.unwrap_or(u32::from(msg.header.table)) != u32::from(RouteHeader::RT_TABLE_MAIN)
         {
             return false;
@@ -443,6 +491,8 @@ impl NetlinkIfConfiger {
         other_route.destination == destination
             && other_route.prefix == cidr_prefix
             && other_route.ifindex == Some(ifidx)
+            && other_route.gateway.is_none()
+            && other_route.metric.unwrap_or(0) == metric
     }
 }
 
@@ -478,7 +528,7 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
             .attributes
             .push(RouteAttribute::Destination(RouteAddress::Inet(address)));
 
-        send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::NewRoute(message), false)
+        self.add_owned_route(message)
     }
 
     async fn remove_ipv4_route(
@@ -487,17 +537,7 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         address: Ipv4Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let routes = Self::list_routes()?;
-        let ifidx = NetlinkIfConfiger::get_interface_index(name)?;
-
-        for msg in routes {
-            if Self::is_easytier_route(&msg, IpAddr::V4(address), cidr_prefix, ifidx) {
-                send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
-                return Ok(());
-            }
-        }
-
-        Ok(())
+        self.remove_owned_route(name, IpAddr::V4(address), cidr_prefix)
     }
 
     async fn add_ipv4_ip(
@@ -610,7 +650,7 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
                 .push(RouteAttribute::Destination(RouteAddress::Inet6(address)));
         }
 
-        send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::NewRoute(message), false)
+        self.add_owned_route(message)
     }
 
     async fn remove_ipv6_route(
@@ -619,17 +659,7 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         address: std::net::Ipv6Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let routes = Self::list_route_messages(AddressFamily::Inet6)?;
-        let ifidx = NetlinkIfConfiger::get_interface_index(name)?;
-
-        for msg in routes {
-            if Self::is_easytier_route(&msg, IpAddr::V6(address), cidr_prefix, ifidx) {
-                send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
-                return Ok(());
-            }
-        }
-
-        Ok(())
+        self.remove_owned_route(name, IpAddr::V6(address), cidr_prefix)
     }
 }
 
@@ -719,7 +749,7 @@ mod tests {
     #[tokio::test]
     async fn addr_test() {
         let _prepare_env = PrepareEnv::new();
-        let ifcfg = NetlinkIfConfiger {};
+        let ifcfg = NetlinkIfConfiger::default();
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         ifcfg
             .add_ipv4_ip(DUMMY_IFACE_NAME, "10.44.44.4".parse().unwrap(), 24)
@@ -762,7 +792,7 @@ mod tests {
         let _prepare_env = PrepareEnv::new();
         let ret = NetlinkIfConfiger::list_routes().unwrap();
 
-        let ifcfg = NetlinkIfConfiger {};
+        let ifcfg = NetlinkIfConfiger::default();
         println!("{:?}", ret);
 
         ifcfg.set_link_status(DUMMY_IFACE_NAME, true).await.unwrap();
@@ -880,7 +910,7 @@ mod tests {
     async fn ipv6_route_remove_test() {
         let iface = test_iface_name("rr");
         let _link = ScopedDummyLink::new(&iface);
-        let ifcfg = NetlinkIfConfiger {};
+        let ifcfg = NetlinkIfConfiger::default();
         let route_addr = "2001:db8:200::".parse::<std::net::Ipv6Addr>().unwrap();
 
         ifcfg
@@ -922,6 +952,9 @@ mod tests {
         let mut msg = RouteMessage::default();
         msg.header.address_family = AddressFamily::Inet;
         msg.header.destination_prefix_length = 24;
+        msg.header.kind = RouteType::Unicast;
+        msg.header.scope = RouteScope::Universe;
+        msg.attributes.push(RouteAttribute::Priority(65535));
         msg.header.protocol = RouteProtocol::Kernel;
         msg.header.table = RouteHeader::RT_TABLE_MAIN;
         msg.attributes.push(RouteAttribute::Oif(7));
@@ -931,17 +964,43 @@ mod tests {
             )));
 
         let dest = IpAddr::V4("10.144.144.0".parse().unwrap());
-        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7, 65535));
 
         msg.header.protocol = RouteProtocol::Static;
-        assert!(NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
-        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 8));
+        assert!(NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7, 65535));
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 8, 65535));
 
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7, 0));
         msg.header.table = 100;
-        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7, 65535));
         msg.header.table = RouteHeader::RT_TABLE_MAIN;
         msg.attributes.push(RouteAttribute::Table(1000));
-        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7, 65535));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn remove_only_acknowledged_route_with_matching_metric() {
+        let iface = test_iface_name("own");
+        let _link = ScopedDummyLink::new(&iface);
+        let owner = NetlinkIfConfiger::default();
+        let other = NetlinkIfConfiger::default();
+        let v4 = "10.0.0.0".parse().unwrap();
+        let v6 = "2001:db8:ab::".parse().unwrap();
+        run_cmd(&format!("ip route add 10.0.0.0/8 dev {iface} proto static scope link"));
+        run_cmd(&format!("ip -6 route add 2001:db8:ab::/64 dev {iface} proto static metric 12"));
+        owner.add_ipv4_route(&iface, v4, 8, None).await.unwrap();
+        owner.add_ipv6_route(&iface, v6, 64, Some(423)).await.unwrap();
+        assert!(other.add_ipv4_route(&iface, v4, 8, None).await.is_err());
+        other.remove_ipv4_route(&iface, v4, 8).await.unwrap();
+        let show4 = || run_cmd(&format!("ip -4 route show 10.0.0.0/8 dev {iface}"));
+        let show6 = || run_cmd(&format!("ip -6 route show 2001:db8:ab::/64 dev {iface}"));
+        assert!(show4().contains("metric 65535"));
+        assert!(show6().contains("metric 423"));
+        owner.remove_ipv4_route(&iface, v4, 8).await.unwrap();
+        owner.remove_ipv6_route(&iface, v6, 64).await.unwrap();
+        assert!(show4().contains("scope link") && !show4().contains("metric 65535"));
+        assert!(show6().contains("metric 12") && !show6().contains("metric 423"));
     }
 
     #[serial_test::serial]
@@ -949,7 +1008,7 @@ mod tests {
     async fn remove_route_keeps_kernel_connected_route() {
         let iface = test_iface_name("kr");
         let _link = ScopedDummyLink::new(&iface);
-        let ifcfg = NetlinkIfConfiger {};
+        let ifcfg = NetlinkIfConfiger::default();
         run_cmd(&format!("ip addr add 10.144.144.1/24 dev {iface}"));
         run_cmd(&format!("ip -6 addr add fd00:2621::1/64 dev {iface} nodad"));
 
