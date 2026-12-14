@@ -88,6 +88,12 @@ pub fn prepare_credential_network() {
     add_ns_to_bridge("br_b", "ns_adm2");
 }
 
+fn disable_p2p(config: &TomlConfigLoader) {
+    let mut flags = config.get_flags();
+    flags.disable_p2p = true;
+    config.set_flags(flags);
+}
+
 fn credential_private_key_from_secret(credential_secret: &str) -> x25519_dalek::StaticSecret {
     use base64::Engine as _;
 
@@ -1674,21 +1680,26 @@ async fn credential_admin_shared_admin_credential_connectivity(
 ) {
     prepare_credential_network();
 
+    // Keep traffic on the shared/admin relay path; direct P2P would bypass it.
+
     // 10.1.1.1
     let admin_a_config =
         create_admin_config("admin_a", Some("ns_adm"), "10.144.144.1", "fd00::1/64");
+    disable_p2p(&admin_a_config);
     let mut admin_a_inst = Instance::new(admin_a_config);
     admin_a_inst.run().await.unwrap();
 
     // 10.1.1.2
     let shared_b_config =
         create_shared_config("shared_b", Some("ns_c1"), "10.144.144.2", "fd00::2/64");
+    disable_p2p(&shared_b_config);
     let mut shared_b_inst = Instance::new(shared_b_config);
     shared_b_inst.run().await.unwrap();
 
     // 10.1.1.4
     let admin_c_config =
         create_admin_config("admin_c", Some("ns_c3"), "10.144.144.4", "fd00::4/64");
+    disable_p2p(&admin_c_config);
     let mut admin_c_inst = Instance::new(admin_c_config);
     admin_c_inst.run().await.unwrap();
 
@@ -1737,6 +1748,7 @@ async fn credential_admin_shared_admin_credential_connectivity(
         .get_global_ctx()
         .issue_event(GlobalCtxEvent::CredentialChanged);
 
+    disable_p2p(&cred_d_config);
     let mut cred_d_inst = Instance::new(cred_d_config);
     cred_d_inst.run().await.unwrap();
     let cred_d_peer_id = cred_d_inst.peer_id();

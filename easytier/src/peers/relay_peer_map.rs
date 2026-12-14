@@ -171,6 +171,15 @@ impl RelayPeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
+        // Forwarded packets belong to the original sender's end-to-end session.
+        // Do not establish another session or encrypt them at this hop.
+        if msg
+            .peer_manager_header()
+            .is_some_and(|hdr| hdr.from_peer_id.get() != self.my_peer_id)
+        {
+            return self.send_via_next_hop(msg, dst_peer_id, policy).await;
+        }
+
         let now = Instant::now();
 
         self.states.entry(dst_peer_id).or_default().last_active_at = now;

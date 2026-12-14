@@ -836,6 +836,87 @@ async fn relay_peer_map_remove_peer() {
     );
 }
 
+#[tokio::test]
+async fn relay_peer_map_forwards_remote_packets_without_changing_payload() {
+    use super::peer_conn::PeerConn;
+
+    let (relay_tx, _relay_rx) = create_packet_recv_chan();
+    let relay_ctx = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
+        "net1".to_string(),
+        "sec1".to_string(),
+    )));
+    set_secure_mode_cfg(&relay_ctx, true);
+
+    let next_hop_ctx = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
+        "net1".to_string(),
+        "sec1".to_string(),
+    )));
+    set_secure_mode_cfg(&next_hop_ctx, true);
+
+    let (relay_tunnel, next_hop_tunnel) = create_ring_tunnel_pair();
+    let mut relay_conn = PeerConn::new(
+        2,
+        relay_ctx.clone(),
+        relay_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut next_hop_conn = PeerConn::new(
+        3,
+        next_hop_ctx.clone(),
+        next_hop_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let (relay_hs, next_hop_hs) = tokio::join!(
+        relay_conn.do_handshake_as_client(),
+        next_hop_conn.do_handshake_as_server()
+    );
+    relay_hs.unwrap();
+    next_hop_hs.unwrap();
+
+    let peer_map = Arc::new(PeerMap::new(relay_tx, relay_ctx.clone(), 2));
+    peer_map.add_new_peer_conn(relay_conn).await.unwrap();
+
+    let (next_hop_tx, mut next_hop_rx) = create_packet_recv_chan();
+    next_hop_conn.start_recv_loop(next_hop_tx).await;
+
+    let relay = RelayPeerMap::new(
+        peer_map,
+        None,
+        relay_ctx,
+        2,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    for packet_type in [
+        PacketType::RelayHandshake,
+        PacketType::RelayHandshakeAck,
+        PacketType::Data,
+    ] {
+        let mut packet = ZCPacket::new_with_payload(b"end-to-end payload");
+        packet.fill_peer_manager_hdr(1, 3, packet_type as u8);
+        if matches!(packet_type, PacketType::Data) {
+            packet
+                .mut_peer_manager_header()
+                .unwrap()
+                .set_encrypted(true);
+        }
+        let expected = packet.clone();
+        relay
+            .send_msg(packet, 3, NextHopPolicy::LeastHop)
+            .await
+            .unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), next_hop_rx.recv())
+            .await
+            .expect("forwarded packet was held for a local handshake")
+            .unwrap();
+        assert_eq!(forwarded.into_bytes(), expected.into_bytes());
+        assert!(relay.pending_packets.is_empty());
+        assert!(!relay.has_session(3));
+    }
+}
+
 /// Test bidirectional handshake race resolution.
 /// When both peers simultaneously initiate handshake, the one with smaller peer_id
 /// should become initiator, and the other should yield and become responder.
