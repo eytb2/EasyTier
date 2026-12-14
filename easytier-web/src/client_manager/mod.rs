@@ -25,6 +25,8 @@ use tokio::task::JoinSet;
 
 use crate::db::{Db, UserIdInDb, entity::user_running_network_configs};
 
+const MAX_PENDING_HANDSHAKES: usize = 4096;
+
 #[derive(rust_embed::Embed)]
 #[folder = "resources/"]
 #[include = "geoip2-cn.mmdb"]
@@ -98,8 +100,9 @@ impl ClientManager {
     pub async fn add_listener<L: TunnelListener + 'static>(
         &mut self,
         mut listener: L,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<url::Url, anyhow::Error> {
         listener.listen().await?;
+        let local_url = listener.local_url();
         self.listeners_cnt.fetch_add(1, Ordering::Relaxed);
         let sessions = self.client_sessions.clone();
         let storage = self.storage.weak_ref();
@@ -108,38 +111,59 @@ impl ClientManager {
         let feature_flags = self.feature_flags.clone();
         let webhook_config = self.webhook_config.clone();
         self.tasks.spawn(async move {
-            while let Ok(tunnel) = listener.accept().await {
-                let (tunnel, binding) = match security::accept_bound_server(tunnel).await {
-                    Ok(v) => v,
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to accept secure tunnel, dropping connection");
-                        continue;
-                    }
-                };
-                let info = tunnel.info().unwrap();
-                let client_url: url::Url = info.remote_addr.unwrap().into();
-                let location = Self::lookup_location(&client_url, geoip_db.clone());
-                tracing::info!(
-                    "New session from {:?}, secure: {}, location: {:?}",
-                    client_url,
-                    binding.is_some(),
-                    location
-                );
-                let mut session = Session::new(
-                    storage.clone(),
-                    client_url.clone(),
-                    location,
-                    feature_flags.clone(),
-                    webhook_config.clone(),
-                );
-                session.data().write().await.binding = binding;
-                session.serve(tunnel).await;
-                sessions.insert(client_url, Arc::new(session));
+            let mut handshakes = JoinSet::new();
+            'accept: loop {
+                // Some listeners include a WebSocket upgrade in accept(). Keep
+                // that future alive while processing completed handshakes.
+                let accepting = listener.accept();
+                tokio::pin!(accepting);
+                loop {
+                    let result = tokio::select! {
+                        accepted = &mut accepting, if handshakes.len() < MAX_PENDING_HANDSHAKES => {
+                            let Ok(tunnel) = accepted else { break 'accept };
+                            handshakes.spawn(security::accept_bound_server(tunnel));
+                            break;
+                        }
+                        result = handshakes.join_next(), if !handshakes.is_empty() => {
+                            result.unwrap()
+                        }
+                    };
+                    let (tunnel, binding) = match result {
+                        Ok(Ok(value)) => value,
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "failed to accept secure tunnel, dropping connection");
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "secure tunnel handshake task failed");
+                            continue;
+                        }
+                    };
+                    let info = tunnel.info().unwrap();
+                    let client_url: url::Url = info.remote_addr.unwrap().into();
+                    let location = Self::lookup_location(&client_url, geoip_db.clone());
+                    tracing::info!(
+                        "New session from {:?}, secure: {}, location: {:?}",
+                        client_url,
+                        binding.is_some(),
+                        location
+                    );
+                    let mut session = Session::new(
+                        storage.clone(),
+                        client_url.clone(),
+                        location,
+                        feature_flags.clone(),
+                        webhook_config.clone(),
+                    );
+                    session.data().write().await.binding = binding;
+                    session.serve(tunnel).await;
+                    sessions.insert(client_url, Arc::new(session));
+                }
             }
             listeners_cnt.fetch_sub(1, Ordering::Relaxed);
         });
 
-        Ok(())
+        Ok(local_url)
     }
 
     pub fn is_running(&self) -> bool {
@@ -416,5 +440,145 @@ mod tests {
         .unwrap();
         println!("{:?}", req);
         println!("{:?}", mgr);
+    }
+
+    #[tokio::test]
+    async fn slow_handshakes_do_not_block_other_clients() {
+        use easytier::tunnel::{
+            TunnelConnector as _,
+            tcp::{TcpTunnelConnector, TcpTunnelListener},
+        };
+        use tokio::{io::AsyncReadExt as _, net::TcpStream};
+
+        let mut mgr = ClientManager::new(
+            Db::memory_db().await,
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        );
+        let url = mgr
+            .add_listener(TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let addr = url.socket_addrs(|| None).unwrap()[0];
+
+        let mut idle_clients = Vec::new();
+        for _ in 0..4 {
+            idle_clients.push(TcpStream::connect(addr).await.unwrap());
+        }
+
+        // A client that sends its handshake must not wait for the preceding
+        // connections' three-second first-packet timeouts.
+        let mut connector = TcpTunnelConnector::new(url);
+        let client = connector.connect().await.unwrap();
+        let _client = tokio::time::timeout(
+            Duration::from_secs(1),
+            security::upgrade_client_tunnel(client),
+        )
+        .await
+        .expect("healthy client was blocked by idle connections")
+        .unwrap();
+
+        wait_for_condition(
+            || async { mgr.client_sessions.len() == 1 },
+            Duration::from_secs(1),
+        )
+        .await;
+
+        // Dropping the manager must also cancel handshakes that are still waiting.
+        drop(mgr);
+        for mut client in idle_clients {
+            let mut byte = [0];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+                    .await
+                    .expect("pending handshake survived manager shutdown")
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_future_is_preserved_across_completed_handshake() {
+        use std::sync::atomic::AtomicUsize;
+        use easytier::tunnel::{
+            Tunnel, TunnelConnector as _, TunnelError, TunnelListener,
+            tcp::{TcpTunnelConnector, TcpTunnelListener},
+        };
+        use tokio::sync::Notify;
+
+        struct TestListener {
+            inner: TcpTunnelListener,
+            accepted: Arc<AtomicUsize>,
+            second_accept: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl TunnelListener for TestListener {
+            async fn listen(&mut self) -> Result<(), TunnelError> {
+                self.inner.listen().await
+            }
+
+            async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+                let tunnel = self.inner.accept().await?;
+                if self.accepted.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.second_accept.notified().await;
+                }
+                Ok(tunnel)
+            }
+
+            fn local_url(&self) -> url::Url {
+                self.inner.local_url()
+            }
+        }
+
+        let mut mgr = ClientManager::new(
+            Db::memory_db().await,
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        );
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let second_accept = Arc::new(Notify::new());
+        let url = mgr
+            .add_listener(TestListener {
+                inner: TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap()),
+                accepted: accepted.clone(),
+                second_accept: second_accept.clone(),
+            })
+            .await
+            .unwrap();
+
+        let first = TcpTunnelConnector::new(url.clone()).connect().await.unwrap();
+        let _second_raw = tokio::net::TcpStream::connect(url.socket_addrs(|| None).unwrap()[0])
+            .await
+            .unwrap();
+        wait_for_condition(
+            || async { accepted.load(Ordering::SeqCst) == 2 },
+            Duration::from_secs(1),
+        )
+        .await;
+
+        let _first = tokio::time::timeout(
+            Duration::from_secs(1),
+            security::upgrade_client_tunnel(first),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        wait_for_condition(
+            || async { mgr.client_sessions.len() == 1 },
+            Duration::from_secs(1),
+        )
+        .await;
+
+        second_accept.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 }
