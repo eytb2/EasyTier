@@ -917,6 +917,237 @@ async fn relay_peer_map_forwards_remote_packets_without_changing_payload() {
     }
 }
 
+#[tokio::test]
+async fn relay_peer_map_latency_first_handshake_returns_ack_over_least_cost_route() {
+    use super::peer_conn::PeerConn;
+    use super::route_trait::{Route, RouteInterfaceBox};
+    use crate::proto::peer_rpc::RoutePeerInfo;
+    use std::collections::{BTreeSet, HashMap};
+
+    struct PolicyAwareTestRoute {
+        remote_pubkeys: HashMap<PeerId, Vec<u8>>,
+        least_cost_next_hop: HashMap<PeerId, PeerId>,
+        least_hop_next_hop: HashMap<PeerId, PeerId>,
+        created_at: std::time::Instant,
+    }
+
+    #[async_trait::async_trait]
+    impl Route for PolicyAwareTestRoute {
+        async fn open(&self, _interface: RouteInterfaceBox) -> Result<u8, ()> {
+            Ok(0)
+        }
+
+        async fn close(&self) {}
+
+        async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
+            self.least_hop_next_hop.get(&peer_id).copied()
+        }
+
+        async fn get_next_hop_with_policy(
+            &self,
+            peer_id: PeerId,
+            policy: NextHopPolicy,
+        ) -> Option<PeerId> {
+            match policy {
+                NextHopPolicy::LeastCost => self.least_cost_next_hop.get(&peer_id).copied(),
+                NextHopPolicy::LeastHop => self.least_hop_next_hop.get(&peer_id).copied(),
+            }
+        }
+
+        async fn list_routes(&self) -> Vec<crate::proto::api::instance::Route> {
+            vec![]
+        }
+
+        async fn list_proxy_cidrs(&self) -> BTreeSet<cidr::Ipv4Cidr> {
+            BTreeSet::new()
+        }
+
+        async fn list_proxy_cidrs_v6(&self) -> BTreeSet<cidr::Ipv6Cidr> {
+            BTreeSet::new()
+        }
+
+        async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
+            self.remote_pubkeys.get(&peer_id).map(|pubkey| RoutePeerInfo {
+                peer_id,
+                noise_static_pubkey: pubkey.clone(),
+                ..Default::default()
+            })
+        }
+
+        async fn get_peer_info_last_update_time(&self) -> std::time::Instant {
+            self.created_at
+        }
+
+        fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+            Arc::new(Vec::new())
+        }
+    }
+
+    let ctx_a = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
+        "net1".to_string(),
+        "sec1".to_string(),
+    )));
+    set_secure_mode_cfg(&ctx_a, true);
+    let pubkey_a = ctx_a
+        .config
+        .get_secure_mode()
+        .unwrap()
+        .public_key()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+
+    let ctx_b = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
+        "net1".to_string(),
+        "sec1".to_string(),
+    )));
+    set_secure_mode_cfg(&ctx_b, true);
+    let pubkey_b = ctx_b
+        .config
+        .get_secure_mode()
+        .unwrap()
+        .public_key()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+
+    let ctx_r = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
+        "net1".to_string(),
+        "sec1".to_string(),
+    )));
+    set_secure_mode_cfg(&ctx_r, true);
+
+    // Connect peer 1 (A) <-> 99 (R) and peer 2 (B) <-> 99 (R).
+    let (a_r_tunnel, r_a_tunnel) = create_ring_tunnel_pair();
+    let mut a_r_conn = PeerConn::new(1, ctx_a.clone(), a_r_tunnel, Arc::new(PeerSessionStore::new()));
+    let mut r_a_conn = PeerConn::new(99, ctx_r.clone(), r_a_tunnel, Arc::new(PeerSessionStore::new()));
+    let (hs1, hs2) = tokio::join!(
+        a_r_conn.do_handshake_as_client(),
+        r_a_conn.do_handshake_as_server()
+    );
+    hs1.unwrap();
+    hs2.unwrap();
+
+    let (b_r_tunnel, r_b_tunnel) = create_ring_tunnel_pair();
+    let mut b_r_conn = PeerConn::new(2, ctx_b.clone(), b_r_tunnel, Arc::new(PeerSessionStore::new()));
+    let mut r_b_conn = PeerConn::new(99, ctx_r.clone(), r_b_tunnel, Arc::new(PeerSessionStore::new()));
+    let (hs3, hs4) = tokio::join!(
+        b_r_conn.do_handshake_as_client(),
+        r_b_conn.do_handshake_as_server()
+    );
+    hs3.unwrap();
+    hs4.unwrap();
+
+    // Add a blackholed direct peer 1 on B so LeastHop would drop RelayHandshakeAck.
+    let (b_direct_tunnel, a_blackhole_tunnel) = create_ring_tunnel_pair();
+    let mut b_direct_conn = PeerConn::new(
+        2,
+        ctx_b.clone(),
+        b_direct_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut a_blackhole_conn = PeerConn::new(
+        1,
+        ctx_a.clone(),
+        a_blackhole_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let (hs5, hs6) = tokio::join!(
+        b_direct_conn.do_handshake_as_client(),
+        a_blackhole_conn.do_handshake_as_server()
+    );
+    hs5.unwrap();
+    hs6.unwrap();
+    let (blackhole_tx, mut blackhole_rx) = create_packet_recv_chan();
+    a_blackhole_conn.start_recv_loop(blackhole_tx).await;
+    let blackhole_drain = tokio::spawn(async move {
+        while blackhole_rx.recv().await.is_some() {}
+    });
+
+    let (a_tx, _a_rx) = create_packet_recv_chan();
+    let peer_map_a = Arc::new(PeerMap::new(a_tx, ctx_a.clone(), 1));
+    peer_map_a.add_new_peer_conn(a_r_conn).await.unwrap();
+    peer_map_a
+        .add_route(Arc::new(Box::new(PolicyAwareTestRoute {
+            remote_pubkeys: HashMap::from([(2, pubkey_b)]),
+            least_cost_next_hop: HashMap::from([(2, 99)]),
+            least_hop_next_hop: HashMap::from([(2, 99)]),
+            created_at: std::time::Instant::now(),
+        })))
+        .await;
+
+    let (b_tx, _b_rx) = create_packet_recv_chan();
+    let peer_map_b = Arc::new(PeerMap::new(b_tx, ctx_b.clone(), 2));
+    peer_map_b.add_new_peer_conn(b_r_conn).await.unwrap();
+    peer_map_b.add_new_peer_conn(b_direct_conn).await.unwrap();
+    peer_map_b
+        .add_route(Arc::new(Box::new(PolicyAwareTestRoute {
+            remote_pubkeys: HashMap::from([(1, pubkey_a)]),
+            least_cost_next_hop: HashMap::from([(1, 99)]),
+            least_hop_next_hop: HashMap::from([(1, 1)]),
+            created_at: std::time::Instant::now(),
+        })))
+        .await;
+
+    let relay_a = RelayPeerMap::new(
+        peer_map_a,
+        None,
+        ctx_a,
+        1,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let relay_b = RelayPeerMap::new(
+        peer_map_b,
+        None,
+        ctx_b,
+        2,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let (r_a_tx, mut r_a_rx) = create_packet_recv_chan();
+    r_a_conn.start_recv_loop(r_a_tx).await;
+    let (r_b_tx, mut r_b_rx) = create_packet_recv_chan();
+    r_b_conn.start_recv_loop(r_b_tx).await;
+
+    let ack_latency_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let relay_b_fwd = relay_b.clone();
+    let fwd_a_to_b = tokio::spawn(async move {
+        while let Some(pkt) = r_a_rx.recv().await {
+            let _ = relay_b_fwd.handle_handshake_packet(pkt).await;
+        }
+    });
+    let relay_a_fwd = relay_a.clone();
+    let ack_flags_clone = ack_latency_flags.clone();
+    let fwd_b_to_a = tokio::spawn(async move {
+        while let Some(pkt) = r_b_rx.recv().await {
+            if let Some(hdr) = pkt.peer_manager_header()
+                && hdr.packet_type == PacketType::RelayHandshakeAck as u8
+            {
+                ack_flags_clone.lock().unwrap().push(hdr.is_latency_first());
+            }
+            let _ = relay_a_fwd.handle_handshake_packet(pkt).await;
+        }
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        relay_a.handshake_session(2, NextHopPolicy::LeastCost, None),
+    )
+    .await
+    .expect("relay handshake ack used the blackholed least-hop route")
+    .unwrap();
+
+    assert!(relay_a.has_session(2));
+    assert!(relay_b.has_session(1));
+    let flags = ack_latency_flags.lock().unwrap();
+    assert!(!flags.is_empty());
+    assert!(flags.iter().all(|&is_latency_first| is_latency_first));
+
+    fwd_a_to_b.abort();
+    fwd_b_to_a.abort();
+    blackhole_drain.abort();
+}
+
 /// Test bidirectional handshake race resolution.
 /// When both peers simultaneously initiate handshake, the one with smaller peer_id
 /// should become initiator, and the other should yield and become responder.
