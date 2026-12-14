@@ -1005,18 +1005,20 @@ pub mod tests {
             format!("wg://127.0.0.1:{assigned_port}").parse().unwrap(),
             client_cfg,
         );
-        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
-        let client = connector.connect().await.unwrap();
-        let server = accept_task.await.unwrap();
-
-        let (mut server_stream, _) = server.split();
-        let (_, mut client_sink) = client.split();
-        client_sink
-            .send(ZCPacket::new_with_payload(b"wg-rebind"))
-            .await
-            .unwrap();
-        let received = server_stream.next().await.unwrap().unwrap();
-        assert_eq!(received.payload(), b"wg-rebind");
+        // The listener owns the UDP receive task, even after accept returns.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (server, client) = tokio::try_join!(listener.accept(), connector.connect()).unwrap();
+            let (mut server_stream, _server_sink) = server.split();
+            let (_client_stream, mut client_sink) = client.split();
+            client_sink
+                .send(ZCPacket::new_with_payload(b"wg-rebind"))
+                .await
+                .unwrap();
+            let received = server_stream.next().await.unwrap().unwrap();
+            assert_eq!(received.payload(), b"wg-rebind");
+        })
+        .await
+        .expect("no payload after WireGuard listener rebind");
     }
 
     #[tokio::test]

@@ -1599,10 +1599,13 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
         let ctx_clone = ctx.clone();
+        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut last_tick = tokio::time::Instant::now();
 
         let task = tokio::spawn(async move {
             super::NicCtx::reconcile_static_ipv4_loop(ctx_clone, "et0", ip, move || {
                 let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+                tick_tx.send(tokio::time::Instant::now()).unwrap();
                 match n {
                     0..=3 => Err(anyhow::anyhow!("netlink error").into()),
                     4 => Ok(true),
@@ -1618,18 +1621,25 @@ mod tests {
         // +60s -> Err (delay capped at 60s)
         // +60s -> Ok(true) (delay resets to 10s)
         // +10s -> Ok(false)
+        // Let the paused runtime advance to each timer after it is registered.
+        // Advancing from the parent can skip past the child's first poll.
         for step_secs in [10, 20, 40, 60, 60, 10] {
-            tokio::time::advance(Duration::from_secs(step_secs)).await;
-            tokio::task::yield_now().await;
+            let tick = tokio::time::timeout(Duration::from_secs(step_secs + 1), tick_rx.recv())
+                .await
+                .expect("monitor missed its deadline")
+                .expect("monitor stopped before the next check");
+            assert_eq!(tick - last_tick, Duration::from_secs(step_secs));
+            last_tick = tick;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(!task.is_finished());
 
         // Changing static IPv4 stops the monitor loop cleanly on next wakeup.
         ctx.set_ipv4(Some("10.144.144.11/24".parse().unwrap()));
-        tokio::time::advance(Duration::from_secs(10)).await;
-        tokio::task::yield_now().await;
-        assert!(task.is_finished());
+        tokio::time::timeout(Duration::from_secs(11), task)
+            .await
+            .expect("monitor did not stop after IP change")
+            .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 6);
 
         // Enabling DHCP also stops the monitor loop.
@@ -1647,9 +1657,10 @@ mod tests {
             .await;
         });
         ctx2.config.set_dhcp(true);
-        tokio::time::advance(Duration::from_secs(10)).await;
-        tokio::task::yield_now().await;
-        assert!(task2.is_finished());
+        tokio::time::timeout(Duration::from_secs(11), task2)
+            .await
+            .expect("monitor did not stop after enabling DHCP")
+            .unwrap();
         assert_eq!(calls2.load(Ordering::SeqCst), 0);
     }
 }

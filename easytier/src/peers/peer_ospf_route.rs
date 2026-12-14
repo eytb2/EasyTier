@@ -6826,13 +6826,25 @@ mod tests {
 
     #[tokio::test]
     async fn missing_peer_resync_recovers_expired_multihop_route() {
-        use crate::proto::peer_rpc::{RouteConnPeerList, SyncRouteInfoResponse};
+        use crate::proto::peer_rpc::RouteConnPeerList;
 
         for use_bitmap in [false, true] {
             // B(1) -- C(2) -- A(3) -- D(4). Only B expires A's old metadata.
             let peer_mgr = create_mock_pmgr().await;
             let receiver = PeerRoute::new(1, get_mock_global_ctx(), peer_mgr.get_peer_rpc_mgr());
             let service = &receiver.service_impl;
+            // do_sync_route_info reads the direct sender's identity via the interface.
+            *service.interface.lock().await = Some(Box::new(CountingInterface {
+                my_peer_id: 1,
+                peers: Arc::new(Mutex::new(vec![2])),
+                peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                    2,
+                    Some(PeerIdentityType::Admin),
+                )]))),
+                list_peers_calls: Arc::new(AtomicU32::new(0)),
+                get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+            }));
+            service.mark_interface_peers_dirty();
             service.update_my_peer_info();
             service.get_or_create_session(2);
 
