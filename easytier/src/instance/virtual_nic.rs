@@ -869,6 +869,57 @@ impl NicCtx {
         Ok(())
     }
 
+    #[cfg(any(all(target_os = "linux", not(mobile)), test))]
+    async fn reconcile_static_ipv4_loop<F>(
+        ctx: ArcGlobalCtx,
+        ifname: &str,
+        ip: Ipv4Inet,
+        mut reconcile: F,
+    ) where
+        F: FnMut() -> Result<bool, Error>,
+    {
+        use std::time::Duration;
+
+        const PERIOD: Duration = Duration::from_secs(10);
+        let mut delay = PERIOD;
+        loop {
+            tokio::time::sleep(delay).await;
+            if ctx.get_ipv4() != Some(ip) || ctx.config.get_dhcp() {
+                break;
+            }
+            match reconcile() {
+                Ok(restored) => {
+                    if restored {
+                        tracing::warn!(ifname = %ifname, %ip, "restored missing TUN IPv4 address");
+                    }
+                    delay = PERIOD;
+                }
+                Err(err) => {
+                    delay = (delay * 2).min(Duration::from_secs(60));
+                    tracing::warn!(ifname = %ifname, %ip, ?err, ?delay, "failed to reconcile TUN IPv4 address");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(mobile)))]
+    async fn monitor_static_ipv4(&mut self, ip: Ipv4Inet) -> Result<(), Error> {
+        let ctx = self.global_ctx.clone();
+        let name = self
+            .ifname()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("tun ifname is not available"))?;
+        let index = ctx.net_ns.run(|| IfConfiger::get_interface_index(&name))?;
+        self.tasks.spawn(async move {
+            Self::reconcile_static_ipv4_loop(ctx.clone(), &name, ip, || {
+                ctx.net_ns
+                    .run(|| IfConfiger::restore_missing_ipv4(&name, index, ip))
+            })
+            .await;
+        });
+        Ok(())
+    }
+
     async fn do_forward_nic_to_peers_ipv4(ret: ZCPacket, mgr: &PeerManager) {
         if let Some(ipv4) = Ipv4Packet::new(ret.payload()) {
             if ipv4.get_version() != 4 {
@@ -1381,6 +1432,10 @@ impl NicCtx {
         // Assign IPv4 address if provided
         if let Some(ipv4_addr) = ipv4_addr {
             self.assign_ipv4_to_tun_device(ipv4_addr).await?;
+            #[cfg(all(target_os = "linux", not(mobile)))]
+            if !self.global_ctx.config.get_dhcp() {
+                self.monitor_static_ipv4(ipv4_addr).await?;
+            }
             #[cfg(target_os = "windows")]
             self.start_windows_udp_broadcast_relay(ipv4_addr);
         }
@@ -1528,5 +1583,73 @@ mod tests {
         )
         .await;
         assert!(ifcfg.removed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_ipv4_monitor_backs_off_and_stops_when_config_changes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let ctx = get_mock_global_ctx();
+        let ip: cidr::Ipv4Inet = "10.144.144.10/24".parse().unwrap();
+        ctx.set_ipv4(Some(ip));
+        ctx.config.set_dhcp(false);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let ctx_clone = ctx.clone();
+
+        let task = tokio::spawn(async move {
+            super::NicCtx::reconcile_static_ipv4_loop(ctx_clone, "et0", ip, move || {
+                let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0..=3 => Err(anyhow::anyhow!("netlink error").into()),
+                    4 => Ok(true),
+                    _ => Ok(false),
+                }
+            })
+            .await;
+        });
+
+        // 10s -> Err (delay becomes 20s)
+        // +20s -> Err (delay becomes 40s)
+        // +40s -> Err (delay becomes 60s)
+        // +60s -> Err (delay capped at 60s)
+        // +60s -> Ok(true) (delay resets to 10s)
+        // +10s -> Ok(false)
+        for step_secs in [10, 20, 40, 60, 60, 10] {
+            tokio::time::advance(Duration::from_secs(step_secs)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(!task.is_finished());
+
+        // Changing static IPv4 stops the monitor loop cleanly on next wakeup.
+        ctx.set_ipv4(Some("10.144.144.11/24".parse().unwrap()));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        // Enabling DHCP also stops the monitor loop.
+        let ctx2 = get_mock_global_ctx();
+        ctx2.set_ipv4(Some(ip));
+        ctx2.config.set_dhcp(false);
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let calls2_clone = calls2.clone();
+        let ctx2_clone = ctx2.clone();
+        let task2 = tokio::spawn(async move {
+            super::NicCtx::reconcile_static_ipv4_loop(ctx2_clone, "et0", ip, move || {
+                calls2_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            })
+            .await;
+        });
+        ctx2.config.set_dhcp(true);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(task2.is_finished());
+        assert_eq!(calls2.load(Ordering::SeqCst), 0);
     }
 }

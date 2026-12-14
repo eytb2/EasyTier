@@ -168,6 +168,53 @@ impl NetlinkIfConfiger {
         }
     }
 
+    pub(crate) fn restore_missing_ipv4(
+        name: &str,
+        index: u32,
+        ip: Ipv4Inet,
+    ) -> Result<bool, Error> {
+        if Self::list_addresses(name)?.contains(&ip.into()) {
+            return Ok(false);
+        }
+        // Use the original ifindex: a replacement interface may reuse the name.
+        Self::add_ipv4_at_index(index, ip.address(), ip.network_length())?;
+        Ok(true)
+    }
+
+    fn add_ipv4_at_index(index: u32, address: Ipv4Addr, cidr_prefix: u8) -> Result<(), Error> {
+        let mut message = AddressMessage::default();
+
+        message.header.prefix_len = cidr_prefix;
+        message.header.index = index;
+        message.header.family = AddressFamily::Inet;
+
+        message
+            .attributes
+            .push(AddressAttribute::Address(std::net::IpAddr::V4(address)));
+
+        // for IPv4 the IFA_LOCAL address can be set to the same value as
+        // IFA_ADDRESS
+        message
+            .attributes
+            .push(AddressAttribute::Local(std::net::IpAddr::V4(address)));
+
+        // set the IFA_BROADCAST address as well
+        if cidr_prefix == 32 {
+            message
+                .attributes
+                .push(AddressAttribute::Broadcast(address));
+        } else {
+            let ip_addr = u32::from(address);
+            let brd = Ipv4Addr::from((0xffff_ffff_u32) >> u32::from(cidr_prefix) | ip_addr);
+            message.attributes.push(AddressAttribute::Broadcast(brd));
+        };
+
+        send_netlink_req_and_wait_one_resp::<RouteNetlinkMessage>(
+            RouteNetlinkMessage::NewAddress(message),
+            false,
+        )
+    }
+
     fn get_prefix_len(name: &str, ip: Ipv4Addr) -> Result<u8, Error> {
         let addrs = Self::list_addresses(name)?;
         for addr in addrs {
@@ -453,37 +500,7 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         address: Ipv4Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let mut message = AddressMessage::default();
-
-        message.header.prefix_len = cidr_prefix;
-        message.header.index = NetlinkIfConfiger::get_interface_index(name)?;
-        message.header.family = AddressFamily::Inet;
-
-        message
-            .attributes
-            .push(AddressAttribute::Address(std::net::IpAddr::V4(address)));
-
-        // for IPv4 the IFA_LOCAL address can be set to the same value as
-        // IFA_ADDRESS
-        message
-            .attributes
-            .push(AddressAttribute::Local(std::net::IpAddr::V4(address)));
-
-        // set the IFA_BROADCAST address as well
-        if cidr_prefix == 32 {
-            message
-                .attributes
-                .push(AddressAttribute::Broadcast(address));
-        } else {
-            let ip_addr = u32::from(address);
-            let brd = Ipv4Addr::from((0xffff_ffff_u32) >> u32::from(cidr_prefix) | ip_addr);
-            message.attributes.push(AddressAttribute::Broadcast(brd));
-        };
-
-        send_netlink_req_and_wait_one_resp::<RouteNetlinkMessage>(
-            RouteNetlinkMessage::NewAddress(message),
-            false,
-        )
+        Self::add_ipv4_at_index(Self::get_interface_index(name)?, address, cidr_prefix)
     }
 
     async fn set_link_status(&self, name: &str, up: bool) -> Result<(), Error> {
@@ -940,5 +957,30 @@ mod tests {
                 "IPv4:\n{v4_routes}IPv6:\n{v6_routes}"
             );
         }
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn restore_missing_ipv4_restores_only_on_same_ifindex() {
+        let iface = test_iface_name("rv4");
+        let _link = ScopedDummyLink::new(&iface);
+        let ifindex = NetlinkIfConfiger::get_interface_index(&iface).unwrap();
+        let ip: Ipv4Inet = "198.18.1.1/24".parse().unwrap();
+        let extra: Ipv4Inet = "198.18.2.1/32".parse().unwrap();
+
+        run_cmd(&format!("ip addr add {ip} dev {iface}"));
+        run_cmd(&format!("ip addr add {extra} dev {iface}"));
+        assert!(!NetlinkIfConfiger::restore_missing_ipv4(&iface, ifindex, ip).unwrap());
+
+        run_cmd(&format!("ip addr del {ip} dev {iface}"));
+        assert!(NetlinkIfConfiger::restore_missing_ipv4(&iface, ifindex, ip).unwrap());
+
+        let addrs = NetlinkIfConfiger::list_addresses(&iface).unwrap();
+        assert!(addrs.contains(&ip.into()));
+        assert!(addrs.contains(&extra.into()));
+        assert_eq!(
+            NetlinkIfConfiger::get_interface_index(&iface).unwrap(),
+            ifindex
+        );
     }
 }
