@@ -1625,6 +1625,7 @@ mod tests {
             );
         }
         newest.stop().await;
+        assert!(!newest.is_running());
         assert!(storage.remove_session_client(&newest_token, 4));
         assert!(
             storage

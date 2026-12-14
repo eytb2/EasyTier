@@ -184,6 +184,10 @@ impl BidirectRpcManager {
         let Some(mut tasks) = self.tasks.lock().unwrap().take() else {
             return;
         };
+        // A task cancelled before its first poll never installs its defer guard.
+        // Stop advertising this manager as routable before cancelling either worker.
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
@@ -204,5 +208,22 @@ impl BidirectRpcManager {
 
     pub fn is_running(&self) -> bool {
         self.running.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BidirectRpcManager;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn immediate_rpc_stop_before_first_poll_clears_running() {
+        let manager = BidirectRpcManager::new();
+        let _peer = manager.run_and_create_tunnel();
+        assert!(manager.is_running());
+        // No yield between spawning the workers and asking them to stop.
+        manager.stop().await;
+        assert!(!manager.is_running());
+        manager.stop().await;
+        assert!(!manager.is_running());
     }
 }
