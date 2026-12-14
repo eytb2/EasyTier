@@ -446,11 +446,11 @@ impl PeerCenterPeerManagerTrait for PeerMapWithPeerRpcManager {
         let mut ret = PeerInfoForGlobalMap::default();
         for peer in peers {
             if let Some(conns) = self.peer_map.list_peer_conns(peer).await {
-                let Some(min_lat) = conns
-                    .iter()
-                    .map(|conn| conn.stats.as_ref().unwrap().latency_us)
-                    .min()
-                else {
+                let Some(min_lat) = super::min_measured_latency_us(
+                    conns
+                        .iter()
+                        .filter_map(|conn| conn.stats.as_ref().map(|stats| stats.latency_us)),
+                ) else {
                     continue;
                 };
 
