@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 
 use crate::db::{Db, UserIdInDb, entity::user_running_network_configs};
 
-const MAX_PENDING_HANDSHAKES: usize = 4096;
+const MAX_PENDING_HANDSHAKES: usize = 64;
 
 #[derive(rust_embed::Embed)]
 #[folder = "resources/"]
@@ -57,6 +57,7 @@ pub struct ClientManager {
     tasks: JoinSet<()>,
 
     listeners_cnt: Arc<AtomicU32>,
+    handshake_slots: Arc<tokio::sync::Semaphore>,
     next_session_epoch: Arc<AtomicU64>,
 
     client_sessions: Arc<DashMap<url::Url, Arc<Session>>>,
@@ -88,6 +89,7 @@ impl ClientManager {
             tasks,
 
             listeners_cnt: Arc::new(AtomicU32::new(0)),
+            handshake_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES)),
             next_session_epoch: Arc::new(AtomicU64::new(0)),
 
             client_sessions,
@@ -125,6 +127,7 @@ impl ClientManager {
         let sessions = self.client_sessions.clone();
         let storage = self.storage.weak_ref();
         let next_session_epoch = self.next_session_epoch.clone();
+        let slots = self.handshake_slots.clone();
         let geoip_db = self.geoip_db.clone();
         let feature_flags = self.feature_flags.clone();
         let webhook_config = self.webhook_config.clone();
@@ -133,13 +136,22 @@ impl ClientManager {
             loop {
                 // Some listeners include a WebSocket upgrade in accept(). Keep
                 // that future alive while processing completed handshakes.
-                let accepting = easytier::tunnel::accept_with_rebind(&mut listener);
+                // An idle listener must not reserve a slot. At capacity each listener
+                // holds at most one accepted tunnel while waiting for the shared budget.
+                let accepting = async {
+                    let tunnel = easytier::tunnel::accept_with_rebind(&mut listener).await;
+                    let permit = slots.clone().acquire_owned().await.expect("manager owns slots");
+                    (tunnel, permit)
+                };
                 tokio::pin!(accepting);
                 loop {
                     let result = tokio::select! {
-                        accepted = &mut accepting, if handshakes.len() < MAX_PENDING_HANDSHAKES => {
-                            let tunnel = accepted;
-                            handshakes.spawn(security::accept_bound_server(tunnel));
+                        (tunnel, permit) = &mut accepting => {
+                            // Retain the permit until the result is drained, including
+                            // completed handshakes whose sockets are still in JoinSet.
+                            handshakes.spawn(async move {
+                                (security::accept_bound_server(tunnel).await, permit)
+                            });
                             break;
                         }
                         result = handshakes.join_next(), if !handshakes.is_empty() => {
@@ -147,8 +159,8 @@ impl ClientManager {
                         }
                     };
                     let (tunnel, binding) = match result {
-                        Ok(Ok(value)) => value,
-                        Ok(Err(error)) => {
+                        Ok((Ok(value), _permit)) => value,
+                        Ok((Err(error), _permit)) => {
                             tracing::warn!(%error, "failed to accept secure tunnel, dropping connection");
                             continue;
                         }
@@ -383,7 +395,8 @@ impl
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{sync::{Arc, atomic::Ordering}, time::Duration};
+    use super::{Session, StorageToken, security};
 
     use easytier::{
         instance_manager::NetworkInstanceManager,
@@ -461,6 +474,40 @@ mod tests {
         .unwrap();
         println!("{:?}", req);
         println!("{:?}", mgr);
+    }
+
+    #[tokio::test]
+    async fn handshake_budget_is_shared_and_released_across_listeners() {
+        use easytier::tunnel::{
+            TunnelConnector as _,
+            tcp::{TcpTunnelConnector, TcpTunnelListener},
+        };
+        let mut mgr = ClientManager::new(
+            Db::memory_db().await,
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(None, None, None, None, None)),
+        );
+        let slots = mgr.handshake_slots.clone();
+        assert_eq!(slots.available_permits(), 64);
+        let _reserved = slots.clone().acquire_many_owned(63).await.unwrap();
+        let first = mgr
+            .add_listener(TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap()))
+            .await.unwrap();
+        let second = mgr
+            .add_listener(TcpTunnelListener::new("tcp://127.0.0.1:0".parse().unwrap()))
+            .await.unwrap();
+        let slow = tokio::net::TcpStream::connect(first.socket_addrs(|| None).unwrap()[0])
+            .await.unwrap();
+        wait_for_condition(|| async { slots.available_permits() == 0 }, Duration::from_secs(1)).await;
+        let client = TcpTunnelConnector::new(second).connect().await.unwrap();
+        let handshake = security::upgrade_client_tunnel(client);
+        tokio::pin!(handshake);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut handshake).await.is_err());
+        drop(slow);
+        let _client = tokio::time::timeout(Duration::from_secs(1), handshake)
+            .await.expect("second listener never received the released permit").unwrap();
+        wait_for_condition(|| async { slots.available_permits() == 1 }, Duration::from_secs(1)).await;
     }
 
     #[tokio::test]
@@ -746,7 +793,6 @@ mod tests {
                 Tunnel, TunnelConnector as _, TunnelError, TunnelListener,
                 tcp::{TcpTunnelConnector, TcpTunnelListener},
             },
-            web_client::security,
         };
 
         struct FailingListener {
