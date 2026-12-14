@@ -1,0 +1,73 @@
+name: EasyTier relay ARM64 verification
+on:
+  push:
+    branches: ["ci/kwrt-relay-1214"]
+permissions:
+  contents: read
+env:
+  SOURCE: ff08f0ef25e607dae9fa09e2b6b8bf1d4d7f9981
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  TARGET: aarch64-unknown-linux-musl
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [test, release]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-build
+        with:
+          gui: 'false'
+          pnpm: ${{ matrix.kind == 'release' && 'true' || 'false' }}
+          target: ${{ env.TARGET }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Format touched files
+        if: matrix.kind == 'test'
+        run: |
+          rustup component add rustfmt
+          git diff --name-only 8a740a18d286254a34386269461bed1019161578..HEAD -- '*.rs' | xargs -r rustfmt --edition 2024 --config skip_children=true
+          git diff > format.patch
+          git restore .
+      - uses: actions/upload-artifact@v5
+        if: matrix.kind == 'test'
+        with:
+          name: formatting
+          path: format.patch
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mqtt-map-${{ matrix.kind }}
+          cache-on-failure: true
+      - name: Map, reconnect and relay regression tests
+        if: matrix.kind == 'test'
+        run: |
+          cargo test --locked -p easytier --lib --features full -- mqtt_map:: web_client:: common::backoff:: connector::manual::tests::peer_retry_ connector::manual::tests::reconnect_timeout_ peer_session_store_ peer_session_filter_skips_relay_packet_for_next_hop relay_peer_map_ unmeasured_connections peer_without_measured sub_millisecond_lan missing_peer_resync empty_peer_uses_relay peer_conn_handshake_anonymizes same_source_port_to_mapped removing_closing_connection expired_syn_releases translated_port_wrap exhausted_translated_ports concurrent_syns_share half_close_preserves smoltcp_listener_ports_are_unique accept_with_rebind_ static_ipv4_monitor_ route_match_requires_static
+          cargo test --locked -p easytier-web -- mqtt:: slow_handshakes_do_not_block_other_clients accept_future_is_preserved pruning_ owns_session_fences connected_webhook_observes accept_errors_rebind_listener
+      - name: Compile static Core, CLI and embedded Web
+        if: matrix.kind == 'release'
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          cargo build --release --locked -p easytier -p easytier-web --target "$TARGET" --features easytier/mimalloc,easytier-web/embed --bin easytier-core --bin easytier-cli --bin easytier-web
+          mkdir dist
+          cp "target/$TARGET/release/easytier-web" dist/
+          for bin in easytier-core easytier-cli; do
+            cp "target/$TARGET/release/$bin" dist/
+            "dist/$bin" -V | grep -F "2.6.4-${SOURCE:0:8}"
+          done
+          echo "$SOURCE" > dist/source.txt
+          (cd dist && sha256sum easytier-core easytier-cli easytier-web > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v5
+        if: matrix.kind == 'release'
+        with:
+          name: easytier-linux-aarch64
+          path: dist/
+          retention-days: 30
