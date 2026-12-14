@@ -429,8 +429,14 @@ impl NetlinkIfConfiger {
         cidr_prefix: u8,
         ifidx: u32,
     ) -> bool {
-        // Only routes we added (RTPROT_STATIC), not the kernel's connected route.
-        if msg.header.protocol != RouteProtocol::Static {
+        // RTA_TABLE overrides rtm_table, including for policy table IDs above 255.
+        let table = msg.attributes.iter().find_map(|attr| match attr {
+            RouteAttribute::Table(id) => Some(*id),
+            _ => None,
+        });
+        if msg.header.protocol != RouteProtocol::Static
+            || table.unwrap_or(u32::from(msg.header.table)) != u32::from(RouteHeader::RT_TABLE_MAIN)
+        {
             return false;
         }
         let other_route: Route = msg.clone().into();
@@ -917,6 +923,7 @@ mod tests {
         msg.header.address_family = AddressFamily::Inet;
         msg.header.destination_prefix_length = 24;
         msg.header.protocol = RouteProtocol::Kernel;
+        msg.header.table = RouteHeader::RT_TABLE_MAIN;
         msg.attributes.push(RouteAttribute::Oif(7));
         msg.attributes
             .push(RouteAttribute::Destination(RouteAddress::Inet(
@@ -929,6 +936,12 @@ mod tests {
         msg.header.protocol = RouteProtocol::Static;
         assert!(NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
         assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 8));
+
+        msg.header.table = 100;
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
+        msg.header.table = RouteHeader::RT_TABLE_MAIN;
+        msg.attributes.push(RouteAttribute::Table(1000));
+        assert!(!NetlinkIfConfiger::is_easytier_route(&msg, dest, 24, 7));
     }
 
     #[serial_test::serial]
